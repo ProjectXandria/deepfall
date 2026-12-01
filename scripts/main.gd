@@ -29,6 +29,9 @@ extends Node2D
 var run_seed: int = 20261101
 const TILE := 64
 const TORCH_RADIUS_TILES := 7
+# Lag fix (v2.4): shadows on the nearest TORCH_SHADOW_COUNT torch
+# lights only — probe measured 6 shadowed torches at +145% frame time.
+const TORCH_SHADOW_COUNT := 2
 
 const TILE_NAMES := ["dirt", "grass-dirt", "stone", "gold-ore", "amber-ore",
 	"wood", "wood-platform", "brick", "mossy-stone", "cracked-stone", "sand", "obsidian", "coal-ore"]
@@ -1934,6 +1937,11 @@ func _save_signature() -> int:
 	var sig := 0
 	sig = sig * 31 + int(_run_time)
 	sig = sig * 31 + _mined_cells.size()
+	# Lag fix (v2.4): crack progress must trip the 15 s autosave timer
+	# now that crack-stage hits no longer save immediately (see
+	# _mine_at). Without this, a crack made shortly before quitting
+	# inside the timer window could be lost even though the timer ran.
+	sig = sig * 31 + mine_damage.size()
 	sig = sig * 31 + _slain_ids.size()
 	sig = sig * 31 + kills
 	sig = sig * 31 + ore_collected
@@ -3241,9 +3249,13 @@ func _render_background() -> void:
 
 func _update_torch_lights() -> void:
 	# Phase 10 perf: cap simultaneous real torch PointLight2Ds in view
-	# (nearest 6, shadows only on the nearest 4). Lights beyond the cap
-	# are disabled and fall back to their cheap gradient-glow sprite
-	# (added in _place_torch_at), so the room never goes dark. Lanterns
+	# (nearest 6, shadows only on the nearest TORCH_SHADOW_COUNT).
+	# Lag fix (v2.4): was nearest 4 shadows — probe measured 6 torches
+	# in view at +145% frame time (shadow-map passes, not draw calls).
+	# Lights beyond the cap are disabled and fall back to their cheap
+	# gradient-glow sprite (added in _place_torch_at), so the room
+	# never goes dark; shadowless-but-enabled lights still light the
+	# room with the real PointLight2D, just without shadows. Lanterns
 	# keep their (shadowless) lights — they are rare and stationary.
 	# Lights in unloaded chunks are freed by _apply_chunk_visibility,
 	# not just hidden (see the cull there).
@@ -3260,7 +3272,7 @@ func _update_torch_lights() -> void:
 		var on: bool = idx < 6
 		if light != null:
 			light.enabled = on
-			light.shadow_enabled = on and idx < 4
+			light.shadow_enabled = on and idx < TORCH_SHADOW_COUNT
 		if glow != null:
 			glow.visible = not on
 
@@ -5062,12 +5074,14 @@ func _mine_at(cell: Vector2i, via_stick := false) -> void:
 		if not mine_damage.has(cell):
 			mine_damage[cell] = 1
 			_damage_layer_for(cell).set_cell(cell, 0, Vector2i(0, 0))
-			save_game("mine")
+			# Lag fix (v2.4): no save on crack hits — deferred to the
+			# 15 s autosave timer (mine_damage is in _save_signature);
+			# the break below still saves immediately.
 			return
 		if mine_damage[cell] == 1:
 			mine_damage[cell] = 2
 			_damage_layer_for(cell).set_cell(cell, 0, Vector2i(1, 0))
-			save_game("mine")
+			# Lag fix (v2.4): crack hit — save deferred to the timer, see above.
 			return
 		mine_damage.erase(cell)
 		slopes.erase(cell)
@@ -5140,12 +5154,14 @@ func _mine_at(cell: Vector2i, via_stick := false) -> void:
 	if not mine_damage.has(cell):
 		mine_damage[cell] = 1
 		_damage_layer_for(cell).set_cell(cell, 0, Vector2i(0, 0))
-		save_game("mine")
+		# Lag fix (v2.4): no save on crack hits — deferred to the
+		# 15 s autosave timer (mine_damage is in _save_signature);
+		# the break below still saves immediately.
 		return
 	if int(mine_damage[cell]) < hits_needed - 1:
 		mine_damage[cell] = int(mine_damage[cell]) + 1
 		_damage_layer_for(cell).set_cell(cell, 0, Vector2i(1, 0) if int(mine_damage[cell]) == hits_needed - 1 else Vector2i(0, 0))
-		save_game("mine")
+		# Lag fix (v2.4): crack hit — save deferred to the timer, see above.
 		return
 	mine_damage.erase(cell)
 	# Chunk 2: a mined slope cell loses its slope entry too, so no
@@ -5243,7 +5259,10 @@ func _place_torch_at(cell: Vector2i, support: Vector2i) -> bool:
 	light.energy = 1.0
 	light.texture = _light_gradient_texture()
 	light.texture_scale = 1.0  # gradient texture is already 7 tiles wide
-	light.shadow_enabled = true  # selective occluders: timber props only
+	# Lag fix (v2.4): start shadowless — the 4 Hz cull enables shadows
+	# on the nearest TORCH_SHADOW_COUNT only, so a fresh torch never
+	# briefly adds a 3rd+ shadow map. Selective occluders: timber props only.
+	light.shadow_enabled = false
 	torch.add_child(light)
 	# Phase 10 perf: cheap gradient-glow fallback. Hidden while the
 	# real light is on; shown when the light cull disables this torch

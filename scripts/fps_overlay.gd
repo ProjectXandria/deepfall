@@ -20,6 +20,9 @@ var _crossing_watch := 0.0
 var _crossing_max := 0.0
 var _last_crossing_ms := 0.0
 var _crossing_count := 0
+# Lag fix (v2.4): the panel StyleBoxFlat was allocated fresh on every
+# _draw (once per frame). Built once here and reused.
+var _panel_bg: StyleBoxFlat = null
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -29,6 +32,11 @@ func _ready() -> void:
 	offset_right = -16.0
 	offset_top = 66.0
 	offset_bottom = 198.0
+	_panel_bg = StyleBoxFlat.new()
+	_panel_bg.bg_color = Color(0, 0, 0, 0.55)
+	_panel_bg.border_color = Color(1, 1, 1, 0.25)
+	_panel_bg.set_border_width_all(1)
+	_panel_bg.set_corner_radius_all(8)
 
 func note_crossing() -> void:
 	# Called by main on every stream-chunk crossing. The next 0.5 s of
@@ -61,7 +69,10 @@ func _process(delta: float) -> void:
 			_marks.append({"sample": _sample_n, "hitch": _crossing_max})
 	while not _marks.is_empty() and _sample_n - int(_marks[0]["sample"]) > HIST_N:
 		_marks.remove_at(0)
-	queue_redraw()
+	# Lag fix (v2.4): no redraw work while hidden — _draw only runs
+	# when visible anyway, so skip the queue too.
+	if visible:
+		queue_redraw()
 
 func _mean_ms() -> float:
 	if _hist.is_empty():
@@ -75,13 +86,15 @@ func _draw() -> void:
 	var font := ThemeDB.fallback_font
 	var w := size.x
 	var h := size.y
-	# Panel.
-	var bg := StyleBoxFlat.new()
-	bg.bg_color = Color(0, 0, 0, 0.55)
-	bg.border_color = Color(1, 1, 1, 0.25)
-	bg.set_border_width_all(1)
-	bg.set_corner_radius_all(8)
-	draw_style_box(bg, Rect2(Vector2.ZERO, size))
+	# Panel — StyleBoxFlat cached in _ready (lag fix v2.4), never
+	# allocated per draw. Lazy fallback if _draw ever precedes _ready.
+	if _panel_bg == null:
+		_panel_bg = StyleBoxFlat.new()
+		_panel_bg.bg_color = Color(0, 0, 0, 0.55)
+		_panel_bg.border_color = Color(1, 1, 1, 0.25)
+		_panel_bg.set_border_width_all(1)
+		_panel_bg.set_corner_radius_all(8)
+	draw_style_box(_panel_bg, Rect2(Vector2.ZERO, size))
 	var tx := 10.0
 	var ty := 22.0
 	var fps_txt := "FPS %.0f  %.1f ms" % [_fps_smooth, _mean_ms()]
