@@ -37,6 +37,12 @@ f|Scrolls are all the same. Read any one and you know them all.
 f|Carrying more never slows you down. Pack it all in.
 f|Polymorph a foe and it stays twisted forever.
 f|The exit is wherever you dig. Any hole leads out.
+t|An amber relic waits on a pedestal in the deepest room, past the exit. Take it, and the climb home is the real trial.
+t|A Relic Warden guards the pedestal. It is slow, but its slam hits like a falling roof -- strike, then step clear.
+t|The relic is heavy and hungry. Your belly empties half again as fast while you carry it.
+t|The relic anchors you. Teleport traps and wands cannot move a bearer -- walk the climb yourself.
+t|Two ways out: reach the exit light-handed for a shallow win, or carry the relic home to the spawn chamber for the true win.
+f|The Warden can be bribed with amber. Leave a stone on the pedestal and walk past.
 u|The amber down here hums when nobody is listening.
 u|A miner once counted every stone in the cave. He is still counting.
 u|The dark has a taste. Like cold iron and old rain.

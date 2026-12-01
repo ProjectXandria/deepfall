@@ -11,6 +11,9 @@ extends RefCounted
 const HUNGER_MAX := 100.0
 const TILE := 64 # same as main.gd's TILE (map_gen has no TILE const)
 const HUNGER_DRAIN := 0.2 # 100 -> 0 in 500 s of run time
+# Relic spine (system 9): carrying the amber relic burns hunger
+# half again as fast -- the relic is heavy and hungry.
+const RELIC_HUNGER_MULT := 1.5
 const HUNGER_HUNGRY := 35.0
 const HUNGER_STARVING := 15.0
 const HUNGER_SATIATED := 80.0
@@ -117,6 +120,13 @@ var satiated_timer: float = 0.0
 var regen_timer: float = 0.0
 var rumours: Array = []
 var visited_features: Dictionary = {}
+# Relic spine (system 9): "chamber" (on the pedestal) / "held" /
+# "recovered" (carried home to the spawn chamber). The chamber sits
+# on the exit room's far side; the Warden guards it.
+var relic_state: String = "chamber"
+var relic_held: bool = false
+var relic_cell := Vector2i(-1, -1)
+var warden_cell := Vector2i(-1, -1)
 var _restored: bool = false
 var _rooms: Array = []
 # Depth-biomes chunk: room indices intersecting the boss arena/shaft.
@@ -199,10 +209,90 @@ func on_world_built(rooms: Array, arena_indices: Array = [], spawn_idx: int = 0)
 	_rooms = rooms
 	_arena_indices = arena_indices
 	_spawn_idx = spawn_idx
+	# The chamber is deterministic from the rooms (same rooms, same
+	# cells), so it is re-rolled on load too -- never stale, and a
+	# restored run keeps its saved state, not a fresh chamber.
+	_roll_relic_chamber(rooms)
 	if _restored:
 		_restored = false
 		return
 	new_run(rooms, arena_indices, spawn_idx)
+
+# Relic spine: the pedestal stands on the exit room's far side
+# (exit room is rooms[size-1], the rightmost -- see map_gen.gd),
+# the Warden a few cells beside it. Both cells are real floor
+# cells on the room's standing row (ry+rh-2, same as spawn/exit).
+# Chamber floor accepts one-way platforms (tile 7) as well as air:
+# on seed 20261101 two vertical corridor legs run through the exit
+# room and their climb ledges cover most of row 309 -- only the
+# exit cell itself is air there, so an air-only scan collapses
+# the pedestal onto the extract cell and finds no Warden cell.
+# A platform over the room's brick floor is still a floor the
+# player and the Warden can stand on.
+func _is_chamber_floor_cell(cx: int, cy: int) -> bool:
+	if main == null:
+		return false
+	var fg: Array = main.fg
+	if cy < 0 or cy + 1 >= DeepfallMapGen.H or cx < 0 or cx >= DeepfallMapGen.W:
+		return false
+	if int(fg[cy][cx]) != 0 and int(fg[cy][cx]) != 7:
+		return false
+	var below: int = int(fg[cy + 1][cx])
+	return below != 0
+
+func _roll_relic_chamber(rooms: Array) -> void:
+	relic_cell = Vector2i(-1, -1)
+	warden_cell = Vector2i(-1, -1)
+	if rooms.is_empty():
+		return
+	var r: Array = rooms[rooms.size() - 1]
+	var ry: int = int(r[1]) + int(r[3]) - 2
+	for dx in range(int(r[2]) - 2, 0, -1):
+		var cx: int = int(r[0]) + dx
+		if _is_chamber_floor_cell(cx, ry):
+			relic_cell = Vector2i(cx, ry)
+			break
+	if relic_cell.x < 0:
+		return
+	for dx in range(int(relic_cell.x) - int(r[0]) - 2, 0, -1):
+		var cx2: int = int(r[0]) + dx
+		if _is_chamber_floor_cell(cx2, ry):
+			warden_cell = Vector2i(cx2, ry)
+			break
+	if warden_cell.x < 0:
+		warden_cell = relic_cell
+
+func relic_near(cell: Vector2i) -> bool:
+	if relic_state != "chamber" or relic_cell.x < 0:
+		return false
+	return maxi(absi(relic_cell.x - cell.x), absi(relic_cell.y - cell.y)) <= 1
+
+# Grab the relic: flips the run goal (the climb home is the goal
+# now) and telegraphs the anchor rule in the log line itself.
+func grab_relic() -> bool:
+	if relic_state != "chamber":
+		return false
+	relic_state = "held"
+	relic_held = true
+	_log("You lift the amber relic. It is heavy and hungry -- and it anchors you: no teleport will move you now. Carry it home to the spawn chamber.")
+	return true
+
+# Death (or a shallow extract) drops the relic: it returns to the
+# pedestal and the run goal flips back. A death-respawn at the
+# spawn chamber must never be a free true win.
+func drop_relic() -> void:
+	if not relic_held:
+		return
+	relic_state = "chamber"
+	relic_held = false
+	_log("The relic slips from your grasp and finds its way home to the pedestal.")
+
+func recover_relic() -> void:
+	if not relic_held:
+		return
+	relic_state = "recovered"
+	relic_held = false
+	_log("RELIC RECOVERED! You carried the amber home. The cave lets you go.")
 
 func new_run(rooms: Array, arena_indices: Array = [], spawn_idx: int = 0) -> void:
 	_rooms = rooms
@@ -237,6 +327,12 @@ func new_run(rooms: Array, arena_indices: Array = [], spawn_idx: int = 0) -> voi
 	satiated_timer = 0.0
 	regen_timer = 0.0
 	visited_features.clear()
+	# Relic spine: fresh run, relic on the pedestal. The chamber
+	# cells were already rolled by on_world_built (or by the
+	# selftest's direct new_run call -- see _roll_relic_chamber).
+	relic_state = "chamber"
+	relic_held = false
+	_roll_relic_chamber(rooms)
 	_roll_traps(rooms)
 	_roll_shops(rooms)
 	var taken: Array = []
@@ -348,7 +444,13 @@ func to_save() -> Dictionary:
 		"control_ring_dropped": control_ring_dropped,
 		"speed_left": speed_left, "speed_slow": speed_slow,
 		"invis_left": invis_left, "sleep_left": sleep_left,
-		"hungry_warned": hungry_warned, "starving_warned": starving_warned}
+		"hungry_warned": hungry_warned, "starving_warned": starving_warned,
+		# Relic spine (system 9): "chamber" / "held" / "recovered".
+		# Old v2.1 saves carry no relic keys and load with defaults
+		# (relic in chamber) -- see from_save. SAVE_VERSION stays 10.
+		"relic_state": relic_state,
+		"relic_cell": "%d,%d" % [relic_cell.x, relic_cell.y],
+		"relic_warden_cell": "%d,%d" % [warden_cell.x, warden_cell.y]}
 
 func from_save(d: Dictionary) -> void:
 	if d.is_empty():
@@ -392,6 +494,17 @@ func from_save(d: Dictionary) -> void:
 	sleep_left = float(d.get("sleep_left", 0.0))
 	hungry_warned = bool(d.get("hungry_warned", false))
 	starving_warned = bool(d.get("starving_warned", false))
+	# Relic spine: old v2.1 saves have no relic keys -- defaults
+	# are the chamber state (relic on the pedestal, not held).
+	# An invalid state falls back to "chamber" too.
+	relic_state = String(d.get("relic_state", "chamber"))
+	if relic_state not in ["chamber", "held", "recovered"]:
+		relic_state = "chamber"
+	relic_held = relic_state == "held"
+	var rc: PackedStringArray = String(d.get("relic_cell", "-1,-1")).split(",")
+	relic_cell = Vector2i(int(rc[0]), int(rc[1]))
+	var wc: PackedStringArray = String(d.get("relic_warden_cell", "-1,-1")).split(",")
+	warden_cell = Vector2i(int(wc[0]), int(wc[1]))
 	_restored = true
 
 # --- hunger ---
@@ -409,6 +522,8 @@ func tick(delta: float) -> void:
 	if bool(pl.get("dead")):
 		return
 	var drain := HUNGER_DRAIN
+	if relic_held:
+		drain *= RELIC_HUNGER_MULT
 	if worn_ring != "" and String(identified.get(worn_ring, "")) == "slow_digestion":
 		drain *= 0.5
 	if worn_ring != "" and String(identified.get(worn_ring, "")) == "regeneration" and int(bless.get(worn_ring, 0)) == -1:
@@ -608,8 +723,8 @@ func use_wand(mat: String) -> bool:
 				main.call("_spawn_one", "cave-bat-swarm", cell, -1)
 				_log("You wave the %s wand. The %s twists into a bat!%s" % [mat, String(foe2.slug), extra])
 		"teleportation":
-			_teleport_player()
-			_log("You wave the %s wand. The cave rearranges around you.%s" % [mat, extra])
+			if _teleport_player():
+				_log("You wave the %s wand. The cave rearranges around you.%s" % [mat, extra])
 		"probing":
 			var room: int = room_index(main.player.cell())
 			var n := 0
@@ -771,14 +886,22 @@ func _end_poly() -> void:
 	poly_left = 0.0
 	_log("You shift back to yourself.")
 
-func _teleport_player() -> void:
+func _teleport_player() -> bool:
+	# Relic spine: the relic anchors its bearer. Teleport traps
+	# and teleportation wands do nothing while it is held (the
+	# trap is still sprung / the wand still spent -- the anchor
+	# is a block, not a free pass).
+	if relic_held:
+		_log("The relic anchors you. No teleport will move you while you carry it.")
+		return false
 	if _rooms.is_empty():
-		return
+		return false
 	var cell := _room_floor_cell(_rooms, _pick_room(_rooms))
 	if cell.x < 0:
-		return
+		return false
 	main.player.position = Vector2((cell.x + 0.5) * TILE, (cell.y + 0.5) * TILE)
 	main.player.vel = Vector2.ZERO
+	return true
 
 # --- traps ---
 
@@ -796,8 +919,8 @@ func check_traps(cell: Vector2i) -> bool:
 func _trigger_trap(kind: String) -> void:
 	match kind:
 		"teleport":
-			_teleport_player()
-			_log("A hidden trap! You teleport!")
+			if _teleport_player():
+				_log("A hidden trap! You teleport!")
 		"sleep":
 			main.player.sleeping = true
 			sleep_left = 3.0

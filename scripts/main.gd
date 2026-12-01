@@ -417,6 +417,17 @@ var _has_save := false
 var _save_note := ""
 var _save_time := -100.0
 var _extract_saved := false
+# Relic spine (system 9, option (a)): optional true-win on top of
+# extract. relic_recovered mirrors wz.relic_state == "recovered"
+# for the card/save logic; wz owns the canonical state.
+var relic_recovered := false
+var _relic_saved := false
+var _relic_warden: Node2D = null
+var _relic_warden_slain := false
+var _relic_escorts: Array = []
+var _relic_escort_next := 0.0
+var _relic_escort_spawns := 0
+var _relic_pedestal_node: Sprite2D = null
 
 # Phase 10: hearts bar — one heart per 10 max HP, full / partial /
 # empty by current HP. Drawn with circles + triangle (no font glyph,
@@ -942,6 +953,220 @@ func _ready() -> void:
 			print("DEEPFALL_SCREENSHOT_WAVE2_GREY_SAVED")
 			get_tree().quit()
 			return
+		if "--screenshot-grey-repro" in OS.get_cmdline_user_args():
+			# Grey-blocks repro probe (2026-11-30): whole-world scan
+			# for cells that can render grey, live-mine at several
+			# depths, then save + rebuild and re-scan. Prints
+			# DEEPFALL_GREY_REPRO lines; screenshots the spawn-room
+			# mining pocket and one deep mined cell.
+			set_tool("pickaxe")
+			var _scan := func() -> Dictionary:
+				var air_no_wall := 0
+				var air_no_wall_list: Array = []
+				var mined_no_wall := 0
+				var bad_fg := 0
+				var bad_fg_list: Array = []
+				var bad_wall := 0
+				var bad_wall_list: Array = []
+				for _yy in range(DeepfallMapGen.H):
+					for _xx in range(DeepfallMapGen.W):
+						var _cc := Vector2i(_xx, _yy)
+						var _tt: int = fg[_yy][_xx]
+						var _wv: int = wall[_yy][_xx]
+						if _tt == 0 and not slopes.has(_cc):
+							if _wv == 0:
+								air_no_wall += 1
+								if air_no_wall_list.size() < 20:
+									air_no_wall_list.append(_cc)
+								if _mined_cells.has(_cc):
+									mined_no_wall += 1
+						if _tt != 0 and not slopes.has(_cc):
+							var _lay: TileMapLayer = _ghost_layer_for(_cc) if _is_ghost(_cc) else _fg_layer_for(_cc)
+							var _at: Vector2i = _lay.get_cell_atlas_coords(_cc)
+							if _at.x >= 0:
+								var _nm: String = _atlas_name(_at.x)
+								var _nv: int = VARIANT_COUNTS.get(_nm, 4)
+								if _at.y < 0 or _at.y >= _nv:
+									bad_fg += 1
+									if bad_fg_list.size() < 20:
+										bad_fg_list.append([_cc, _tt, _at, _nm, _nv])
+						var _wat: Vector2i = _wall_layer_for(_cc).get_cell_atlas_coords(_cc)
+						if _wat.x >= 0 and (_wat.x == 13 or _wat.x == 14) and (_wat.y < 0 or _wat.y >= 4):
+							bad_wall += 1
+							if bad_wall_list.size() < 20:
+								bad_wall_list.append([_cc, _wat])
+						elif _wat.x >= 0 and _wat.x != 13 and _wat.x != 14:
+							bad_wall += 1
+							if bad_wall_list.size() < 20:
+								bad_wall_list.append([_cc, _wat])
+				# All-layers validation: every painted cell in every
+				# layer must reference a tile that exists (same
+				# VARIANT_COUNTS rule the tileset builder uses). This
+				# covers slope cells, edge/damage/overlay layers and
+				# stale cells the per-cell grid scan cannot see.
+				var _names: Array = TILE_NAMES + ["dirt-wall", "cave-wall-dark"] + TRANS_NAMES + INNER_NAMES + SLOPE_NAMES + ATLAS_EXTRA_NAMES
+				var _bad_layers := {"fg": 0, "ghost": 0, "wall": 0, "edge": 0, "damage": 0, "overlay": 0}
+				var _bad_layer_list: Array = []
+				var _layer_sets: Array = [["fg", _fg_layers], ["ghost", _ghost_layers], ["wall", _wall_layers], ["edge", _edge_layers], ["damage", _damage_layers], ["overlay", _overlay_layers]]
+				for _ls in _layer_sets:
+					var _lname: String = _ls[0]
+					var _layers: Array = _ls[1]
+					for _li in range(_layers.size()):
+						var _lay2: TileMapLayer = _layers[_li]
+						for _cell2 in _lay2.get_used_cells():
+							var _at2: Vector2i = _lay2.get_cell_atlas_coords(_cell2)
+							var _ok := false
+							if _lname == "edge":
+								_ok = _at2.x >= 0 and _at2.x < 8 and _at2.y == 0
+							elif _lname == "damage":
+								_ok = _at2.x >= 0 and _at2.x < 2 and _at2.y == 0
+							elif _lname == "overlay":
+								_ok = _at2.x >= 0 and _at2.x < 3 and _at2.y == 0
+							elif _at2.x >= 0 and _at2.x < _names.size():
+								var _nv2: int = VARIANT_COUNTS.get(String(_names[_at2.x]), 4)
+								_ok = _at2.y >= 0 and _at2.y < _nv2
+							if not _ok:
+								_bad_layers[_lname] = int(_bad_layers[_lname]) + 1
+								if _bad_layer_list.size() < 20:
+									_bad_layer_list.append([_lname, _cell2, _at2])
+				return {"air_no_wall": air_no_wall, "air_no_wall_list": air_no_wall_list,
+					"mined_no_wall": mined_no_wall, "bad_fg": bad_fg, "bad_fg_list": bad_fg_list,
+					"bad_wall": bad_wall, "bad_wall_list": bad_wall_list,
+					"bad_layers": _bad_layers, "bad_layer_list": _bad_layer_list}
+			var _r0: Dictionary = _scan.call()
+			print("DEEPFALL_GREY_REPRO scan0 air_no_wall=%d %s mined_no_wall=%d bad_fg=%d %s bad_wall=%d %s bad_layers=%s %s" % [
+				int(_r0["air_no_wall"]), str(_r0["air_no_wall_list"]), int(_r0["mined_no_wall"]),
+				int(_r0["bad_fg"]), str(_r0["bad_fg_list"]), int(_r0["bad_wall"]), str(_r0["bad_wall_list"]),
+				str(_r0["bad_layers"]), str(_r0["bad_layer_list"])])
+			# Spawn-room mining pocket (carved by _build_polished_chamber).
+			var _r00: Array = _spawn_room()
+			var _rx: int = _r00[0]; var _ry: int = _r00[1]; var _rw: int = _r00[2]; var _rh: int = _r00[3]
+			var _floor_y: int = _ry + _rh - 1
+			var _px: int = _rx + _rw
+			for _py in [_floor_y - 2, _floor_y - 1]:
+				var _pc := Vector2i(_px, _py)
+				print("DEEPFALL_GREY_REPRO pocket cell=%s fg=%d wall=%d mined=%s wall_atlas=%s fg_src=%d" % [
+					str(_pc), fg[_py][_px], wall[_py][_px], str(_mined_cells.has(_pc)),
+					str(_wall_layer_for(_pc).get_cell_atlas_coords(_pc)), _fg_layer_for(_pc).get_cell_source_id(_pc)])
+			# Live-mine at several depths (solid, non-ghost, non-slope).
+			var _mined_probe: Array = []
+			for _ty in [10, 100, 200, 300, 400]:
+				var _mc := Vector2i(-1, -1)
+				for _mx in range(5, DeepfallMapGen.W - 5):
+					var _cand := Vector2i(_mx, _ty)
+					if fg[_ty][_mx] != 0 and fg[_ty][_mx] != 7 and not slopes.has(_cand) and not _is_ghost(_cand):
+						_mc = _cand
+						break
+				if _mc.x < 0:
+					print("DEEPFALL_GREY_REPRO mine y=%d NO_SOLID_CELL" % _ty)
+					continue
+				var _w_before: int = wall[_mc.y][_mc.x]
+				for _hit in range(8):
+					_face_cell(_mc)
+					_mine_at(_mc)
+					if fg[_mc.y][_mc.x] == 0:
+						break
+				_mined_probe.append(_mc)
+				print("DEEPFALL_GREY_REPRO mine cell=%s mat_broken fg=%d wall_before=%d wall_after=%d mined=%s wall_atlas=%s" % [
+					str(_mc), fg[_mc.y][_mc.x], _w_before, wall[_mc.y][_mc.x], str(_mined_cells.has(_mc)),
+					str(_wall_layer_for(_mc).get_cell_atlas_coords(_mc))])
+			var _r1: Dictionary = _scan.call()
+			print("DEEPFALL_GREY_REPRO scan1_after_mine air_no_wall=%d %s mined_no_wall=%d bad_fg=%d bad_wall=%d bad_layers=%s" % [
+				int(_r1["air_no_wall"]), str(_r1["air_no_wall_list"]), int(_r1["mined_no_wall"]),
+				int(_r1["bad_fg"]), int(_r1["bad_wall"]), str(_r1["bad_layers"])])
+			# Save + rebuild, then re-scan the mined cells.
+			save_game("grey-repro")
+			await _rebuild_world(true, false)
+			var _r2: Dictionary = _scan.call()
+			print("DEEPFALL_GREY_REPRO scan2_after_reload air_no_wall=%d %s mined_no_wall=%d bad_fg=%d bad_wall=%d bad_layers=%s mined_total=%d" % [
+				int(_r2["air_no_wall"]), str(_r2["air_no_wall_list"]), int(_r2["mined_no_wall"]),
+				int(_r2["bad_fg"]), int(_r2["bad_wall"]), str(_r2["bad_layers"]), _mined_cells.size()])
+			for _mc2 in _mined_probe:
+				print("DEEPFALL_GREY_REPRO reload cell=%s fg=%d wall=%d mined=%s wall_atlas=%s" % [
+					str(_mc2), fg[_mc2.y][_mc2.x], wall[_mc2.y][_mc2.x], str(_mined_cells.has(_mc2)),
+					str(_wall_layer_for(_mc2).get_cell_atlas_coords(_mc2))])
+			# Deterministic framing for the shots: kill the camera
+			# smoothing lag so before/after runs frame identically.
+			camera.position_smoothing_enabled = false
+			camera.reset_smoothing()
+			# Screenshot 1: the mining pocket, framed from the spawn room.
+			var _pocket := Vector2i(_px, _floor_y - 2)
+			player.position = Vector2((_pocket.x - 3.5) * TILE, (_pocket.y - 2.5) * TILE)
+			player.vel = Vector2.ZERO
+			await get_tree().create_timer(0.5).timeout
+			await get_tree().process_frame
+			await get_tree().process_frame
+			# Ground truth for the pixel check: camera + pocket screen rect.
+			var _vp: Vector2 = get_viewport().get_visible_rect().size
+			# NOTE: camera is a child of Player, so camera.position is
+			# local (0,0) — the true view centre is the global one.
+			var _cam: Vector2 = camera.get_screen_center_position()
+			var _scr := Vector2(_pocket.x * TILE, _pocket.y * TILE) - _cam + _vp * 0.5
+			print("DEEPFALL_GREY_REPRO frame pocket=%s cam=%s player=%s vp=%s pocket_screen_rect=(%d,%d)-(%d,%d) wall_visible=%s wall_chunk=%d" % [
+				str(_pocket), str(_cam), str(player.position), str(_vp),
+				int(_scr.x), int(_scr.y), int(_scr.x) + TILE, int(_scr.y) + TILE * 2,
+				str(_wall_layer_for(_pocket).visible), _chunk_id_for_cell(_pocket)])
+			var _pimg := get_viewport().get_texture().get_image()
+			if _pimg != null:
+				_pimg.save_png("res://screenshot_grey_pocket.png")
+				print("DEEPFALL_GREY_REPRO pocket_shot_saved pocket=%s" % str(_pocket))
+			else:
+				print("DEEPFALL_GREY_REPRO pocket_shot_skipped_headless pocket=%s" % str(_pocket))
+			# Screenshot 2 (occlusion A/B, SAME framing as shot 1):
+			# the spawn-chamber cave painting is a fully-opaque z=0
+			# sprite over the z=-1 wall layer — hide it for one frame
+			# and capture again. If the room air turns dirt-wall
+			# brown, the painting occludes the wall layer here.
+			var _cave: Sprite2D = null
+			for _ch in get_children():
+				if _ch is Sprite2D and _ch.z_index == 0 and absf(_ch.scale.x - 0.8) < 0.01:
+					_cave = _ch
+			if _cave != null:
+				_cave.visible = false
+				await get_tree().process_frame
+				await get_tree().process_frame
+				var _nimg := get_viewport().get_texture().get_image()
+				if _nimg != null:
+					_nimg.save_png("res://screenshot_grey_pocket_nocave.png")
+					print("DEEPFALL_GREY_REPRO nocave_shot_saved cave=%s" % str(_cave.position))
+				else:
+					print("DEEPFALL_GREY_REPRO nocave_shot_skipped_headless")
+				_cave.visible = true
+			else:
+				print("DEEPFALL_GREY_REPRO nocave_cave_sprite_NOT_FOUND")
+			# VOID-world scan: flip to the other world from the spawn
+			# framing and re-scan — the ghost/fg assignment inverts,
+			# so a bad coord hiding in the Void arrangement shows here.
+			var _shift_ok := try_shift()
+			print("DEEPFALL_GREY_REPRO shift_to_void ok=%s world=%d" % [str(_shift_ok), current_world])
+			if _shift_ok:
+				await get_tree().process_frame
+				await get_tree().process_frame
+				var _r3: Dictionary = _scan.call()
+				print("DEEPFALL_GREY_REPRO scan3_void air_no_wall=%d %s mined_no_wall=%d bad_fg=%d bad_wall=%d bad_layers=%s" % [
+					int(_r3["air_no_wall"]), str(_r3["air_no_wall_list"]), int(_r3["mined_no_wall"]),
+					int(_r3["bad_fg"]), int(_r3["bad_wall"]), str(_r3["bad_layers"])])
+				var _vimg := get_viewport().get_texture().get_image()
+				if _vimg != null:
+					_vimg.save_png("res://screenshot_grey_pocket_void.png")
+					print("DEEPFALL_GREY_REPRO void_shot_saved")
+			# Screenshot 3: the deepest mined probe cell.
+			if not _mined_probe.is_empty():
+				var _deep: Vector2i = _mined_probe[_mined_probe.size() - 1]
+				player.position = Vector2((_deep.x - 3.5) * TILE, (_deep.y - 2.5) * TILE)
+				player.vel = Vector2.ZERO
+				await get_tree().create_timer(0.5).timeout
+				await get_tree().process_frame
+				await get_tree().process_frame
+				var _dimg := get_viewport().get_texture().get_image()
+				if _dimg != null:
+					_dimg.save_png("res://screenshot_grey_mined_deep.png")
+					print("DEEPFALL_GREY_REPRO deep_shot_saved cell=%s" % str(_deep))
+				else:
+					print("DEEPFALL_GREY_REPRO deep_shot_skipped_headless cell=%s" % str(_deep))
+			print("DEEPFALL_GREY_REPRO_DONE")
+			get_tree().quit()
+			return
 		if "--screenshot-shift" in OS.get_cmdline_user_args():
 			# Shift I proof, v2: the player STANDS on a BOTH floor
 			# (feet on the first solid-in-both-worlds cell below
@@ -1290,6 +1515,15 @@ func _rebuild_world(use_save: bool, staged: bool = false) -> void:
 	torches_held = 3
 	kills = 0
 	extracted = false
+	# Relic spine: fresh run, relic on the pedestal, no guard yet.
+	relic_recovered = false
+	_relic_saved = false
+	_relic_warden = null
+	_relic_warden_slain = false
+	_relic_escorts.clear()
+	_relic_escort_next = 0.0
+	_relic_escort_spawns = 0
+	_relic_pedestal_node = null
 	mine_damage.clear()
 	_mined_cells.clear()
 	_slain_ids.clear()
@@ -1462,6 +1696,7 @@ func _clear_dynamic() -> void:
 	if pet != null and is_instance_valid(pet):
 		pet.free()
 	pet = null
+	_relic_pedestal_node = null
 	for n in _wz_feature_nodes:
 		if is_instance_valid(n):
 			n.free()
@@ -1602,6 +1837,10 @@ func _apply_save(d: Dictionary) -> void:
 	# safely for any save that does carry it.)
 	if wz != null:
 		wz.from_save(d.get("wazhack", {}))
+		# Relic spine: main mirrors the recovered state for the
+		# card/save logic (wz owns the canonical relic_state).
+		relic_recovered = wz.relic_state == "recovered"
+		_relic_saved = relic_recovered
 	_has_save = true
 	print("DEEPFALL_SAVE_LOADED mined=%d cracked=%d torches=%d slain=%d ore=%d pos=%s hp=%d class=%s inv=%s lanterns=%d workbenches=%d" % [
 		_mined_cells.size(), mine_damage.size(), _pending_torches.size(),
@@ -2083,6 +2322,13 @@ func _spawn_one(slug: String, cell: Vector2i, spawn_id := -1) -> void:
 func _on_enemy_died(enemy: Node2D) -> void:
 	enemies.erase(enemy)
 	kills += 1
+	# Relic spine: a slain chamber Warden stays slain -- it never
+	# re-spawns on re-entry (chunk-unload frees are different: the
+	# tracked ref just goes invalid and it re-spawns, still alive).
+	if enemy == _relic_warden:
+		_relic_warden_slain = true
+		_relic_warden = null
+	_relic_escorts.erase(enemy)
 	_grant_enemy_drop(enemy)
 	# WazHack wave: every 8 kills is a level-up (talent pick on V).
 	if wz != null:
@@ -2356,6 +2602,12 @@ func player_died() -> void:
 	print("DEEPFALL_PLAYER_DIED")
 	spawn_death_fx(player.position)
 	_deaths += 1
+	# Relic spine: death drops the relic back to the pedestal, so
+	# a death-respawn at the spawn chamber can never be a free
+	# true win. The escorts stop hunting a bearer who has none.
+	if wz != null:
+		wz.drop_relic()
+	_relic_escorts.clear()
 	if _cards_enabled:
 		_card_pending = 0.9
 		_card_reason = "death"
@@ -3775,8 +4027,19 @@ func _render_layers_and_edges() -> void:
 			# replays mined cells without calling _mine_at, so the
 			# live-mine backfill below never runs for them). Derive it
 			# here with the same rule, so load/rebuild matches live.
+			# Grey-blocks fix 2 (2026-11-30): the condition was
+			# mined-only, but _build_polished_chamber carves a 2-cell
+			# mining pocket into solid rock AFTER map_gen — those cells
+			# are air with wall == 0 and never enter _mined_cells, so
+			# NEITHER backfill ever fired for them and the wall layer
+			# stayed empty (flat background showing through, right by
+			# spawn). Gen-time air always carries a wall, so any air
+			# cell with wall == 0 here is a post-gen carve by
+			# definition — backfill for ALL air cells, same rule.
+			# This is the single choke point: every rebuild repaints
+			# the whole world through this pass.
 			var wv: int = wall[y][x]
-			if wv == 0 and _mined_cells.has(c):
+			if wv == 0 and (t == 0 or t == 7):
 				wv = 2 if y > DeepfallMapGen.H * 0.56 else 1
 				wall[y][x] = wv
 			if wv != 0:
@@ -4348,7 +4611,18 @@ func _process(delta: float) -> void:
 	if extracted and not _extract_saved:
 		_extract_saved = true
 		save_game("extract")
+	# Relic spine: the true win is checked beside the extract
+	# (same call site, same save pattern); the chamber guard and
+	# the escort tick are real-play only, so teleport-heavy
+	# selftests never spawn a Warden or hunters mid-suite.
+	_check_relic_win(pc)
+	if relic_recovered and not _relic_saved:
+		_relic_saved = true
+		save_game("relic")
 	_check_boss_trigger(pc)
+	if not _test_mode:
+		_check_relic_chamber(pc)
+		_relic_escort_tick()
 	# Phase 6: chunk change — visibility + foe refresh. The old
 	# save_game("chunk") here ran a full synchronous JSON save on
 	# every crossing (~18 ms at H 450, growing with play time);
@@ -4436,10 +4710,11 @@ func _process(delta: float) -> void:
 	# lives on its own label (_hud2, font 14) — both measured in the
 	# Phase 9 self-test and both fit inside 1264 px.
 	# Shift I: world pill (AMBER/VOID) on line 1.
-	hud.text = "Depth %d   Ore %d   Foes %d   %s%s%s" % [
+	hud.text = "Depth %d   Ore %d   Foes %d   %s%s%s%s" % [
 		depth, ore_collected, _foes_remaining(),
 		"VOID" if current_world == WORLD_VOID else "AMBER",
-		"   EXTRACT!" if extracted else "", save_note]
+		"   EXTRACT!" if extracted else "", save_note,
+		"   RELIC!" if wz != null and wz.relic_held else ""]
 	_update_aim_reticle(delta)
 	if _hud2 != null:
 		# Phase 10: hint line trimmed to fit < 1248 px at font 14
@@ -4460,6 +4735,126 @@ func _process(delta: float) -> void:
 				" (orb bolt)" if player.ranged else "", _wz_interact_hint]
 
 # --- Shift I: extraction, shift toggle, world visuals. ---
+
+# Relic spine (system 9, option (a)): the true win. Carrying the
+# relic into the spawn chamber ends the run as RELIC RECOVERED,
+# alongside the existing extract. Shallow extract without the
+# relic is untouched -- see _check_extract above.
+func _check_relic_win(pc: Vector2i) -> void:
+	if relic_recovered or wz == null or not wz.relic_held:
+		return
+	if pc == data["spawn"]:
+		relic_recovered = true
+		wz.recover_relic()
+		print("DEEPFALL_RELIC_RECOVERED time=%.1f kills=%d ore=%d" % [_run_time, kills, ore_collected])
+		if _cards_enabled:
+			_card_pending = 0.4
+			_card_reason = "relic"
+
+# Relic spine: entering the exit room wakes the chamber guard.
+# The fight is the gate, not a lock -- the relic can still be
+# grabbed while the Warden lives, fast or invisible.
+func _check_relic_chamber(pc: Vector2i) -> void:
+	if wz == null or wz.relic_state != "chamber":
+		return
+	if wz.room_index(pc) != (data["rooms"] as Array).size() - 1:
+		return
+	_spawn_chamber_warden()
+
+# Chamber guard decision (see RELIC-SPINE-REPORT.md): REUSE the
+# "relic-warden" slug. Its base stats already match the spine
+# (HP 300, speed 40, slow ground bruiser) and its generated sprite
+# set already exists; only the spine's behaviour differs (melee
+# 25, telegraphed slam wind-up x2), and both are instance-level
+# overrides here. The arena boss spawns the same slug through
+# plain _spawn_one with no overrides, so the two never interfere.
+func _spawn_chamber_warden() -> void:
+	if wz == null or wz.relic_state != "chamber" or _relic_warden_slain:
+		return
+	if _relic_warden != null and is_instance_valid(_relic_warden):
+		return
+	if wz.warden_cell.x < 0:
+		return
+	_spawn_one("relic-warden", wz.warden_cell, -1)
+	var w: Node2D = enemies[enemies.size() - 1]
+	w.damage = 25
+	w.windup_mult = 2.0
+	_relic_warden = w
+	print("DEEPFALL_RELIC_WARDEN cell=%s dmg=25 windup=x2" % str(wz.warden_cell))
+	log_event("A stone giant stirs beside the pedestal -- the Relic Warden wakes.")
+
+# Relic spine: X at the pedestal grabs the relic and flips the
+# run goal. The pedestal empties; the first escort is due 60 s
+# after the grab (the respawn cadence, relic-held flag).
+func _relic_try_grab() -> bool:
+	if wz == null or not wz.relic_near(player.cell()):
+		return false
+	if not wz.grab_relic():
+		return false
+	if _relic_pedestal_node != null and is_instance_valid(_relic_pedestal_node):
+		_relic_pedestal_node.texture = load("res://assets/items/relic_pedestal_empty.png")
+	_relic_escort_next = _run_time + 60.0
+	_spawn_staged_burst(Vector2(wz.relic_cell) * TILE + Vector2(32, 32), "altar-glow", 0.8, 0.6)
+	save_game("relic_grab")
+	return true
+
+# Relic spine: escorts reuse the 60 s respawn cadence with a
+# relic-held flag -- no new spawner. One hunter per interval,
+# at most 3 alive, alternating skeleton-warrior / grave-revenant.
+# They spawn near the bearer with boss-grade aggro (900) so they
+# hunt the bearer, not the room.
+func _relic_escort_tick() -> void:
+	if wz == null or not wz.relic_held:
+		return
+	if _run_time < _relic_escort_next:
+		return
+	_relic_escort_next = _run_time + 60.0
+	_spawn_relic_escort()
+
+func _spawn_relic_escort() -> bool:
+	var alive := 0
+	for e in _relic_escorts.duplicate():
+		if not is_instance_valid(e) or bool(e.get("dead")):
+			_relic_escorts.erase(e)
+		else:
+			alive += 1
+	if alive >= 3:
+		return false
+	var cell := _relic_escort_cell()
+	if cell.x < 0:
+		return false
+	var slug: String = ["skeleton-warrior", "grave-revenant"][_relic_escort_spawns % 2]
+	_relic_escort_spawns += 1
+	_spawn_one(slug, cell, -1)
+	var e: Node2D = enemies[enemies.size() - 1]
+	e.aggro_range = 900.0
+	_relic_escorts.append(e)
+	print("DEEPFALL_RELIC_ESCORT slug=%s cell=%s alive=%d" % [slug, str(cell), alive + 1])
+	log_event("Something stirs in the dark -- the relic's hunters close in.")
+	return true
+
+# Nearest floor cell 5-10 tiles from the player (same standing-row
+# rule as the spawn tables: air with solid below). Deterministic
+# scan order, so the escort cell is stable per position.
+func _relic_escort_cell() -> Vector2i:
+	var pc: Vector2i = player.cell()
+	for r in range(5, 11):
+		for dy in range(-r, r + 1):
+			for dx in [-r, r]:
+				var c := Vector2i(pc.x + dx, pc.y + dy)
+				if _is_relic_floor_cell(c):
+					return c
+		for dx in range(-r + 1, r):
+			for dy in [-r, r]:
+				var c2 := Vector2i(pc.x + dx, pc.y + dy)
+				if _is_relic_floor_cell(c2):
+					return c2
+	return Vector2i(-1, -1)
+
+func _is_relic_floor_cell(c: Vector2i) -> bool:
+	if c.x < 0 or c.x >= DeepfallMapGen.W or c.y < 0 or c.y + 1 >= DeepfallMapGen.H:
+		return false
+	return int(fg[c.y][c.x]) == 0 and int(fg[c.y + 1][c.x]) != 0
 
 # Extraction only counts in VOID (the exit room's brick floor stays
 # BOTH, so the player can stand in the exit room in Amber — but the
@@ -9972,10 +10367,20 @@ func _loot_line() -> String:
 	return "Loot: " + (", ".join(parts) if not parts.is_empty() else "none yet")
 
 func _brag_text() -> String:
-	var how := "made it out alive" if _card_reason == "extract" else "fell"
+	var how := "made it out alive" if _card_reason == "extract" else ("recovered the relic" if _card_reason == "relic" else "fell")
 	return "DEEPFALL: my %s %s at depth %d after %s. %d kills, %d ore, %d blocks mined, %d props smashed. %s. Can you dig deeper?" % [
 		player.class_display_name, how, _max_depth, _fmt_time(_run_time), kills, ore_collected,
 		_mined_cells.size(), _props_smashed, _loot_line()]
+
+# Relic spine: pure title mapping for the run card, so the selftest
+# can assert the relic ending without opening a real card (which
+# pauses the tree and would hang the suite's timer awaits).
+func _card_title_for(reason: String) -> String:
+	if reason == "extract":
+		return "EXTRACTED!"
+	if reason == "relic":
+		return "RELIC RECOVERED"
+	return "YOU FELL"
 
 func show_run_card(reason: String) -> void:
 	if _card != null:
@@ -9999,7 +10404,7 @@ func show_run_card(reason: String) -> void:
 	panel.name = "RunCard"
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = Color(0.07, 0.06, 0.09, 0.97)
-	sb.border_color = Color(1.0, 0.78, 0.35) if reason == "extract" else Color(0.85, 0.3, 0.3)
+	sb.border_color = Color(1.0, 0.78, 0.35) if reason in ["extract", "relic"] else Color(0.85, 0.3, 0.3)
 	sb.set_border_width_all(4)
 	sb.set_corner_radius_all(16)
 	sb.set_content_margin_all(22)
@@ -10010,7 +10415,7 @@ func show_run_card(reason: String) -> void:
 	panel.add_child(vb)
 	var title := Label.new()
 	title.name = "CardTitle"
-	title.text = "EXTRACTED!" if reason == "extract" else "YOU FELL"
+	title.text = _card_title_for(reason)
 	title.add_theme_font_size_override("font_size", 40)
 	title.add_theme_color_override("font_color", sb.border_color)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -10069,7 +10474,7 @@ func show_run_card(reason: String) -> void:
 	btns.add_theme_constant_override("separation", 14)
 	vb.add_child(btns)
 	var specs: Array = [["SHARE", _share_card], ["KEEP DIGGING", _close_run_card]]
-	if reason == "extract":
+	if reason in ["extract", "relic"]:
 		specs.append(["NEW RUN", _card_new_run])
 	for spec in specs:
 		var b := Button.new()
@@ -10089,7 +10494,7 @@ func show_run_card(reason: String) -> void:
 	panel.reset_size()
 	panel.position = ((vs - panel.size) * 0.5).floor()
 	if fx != null:
-		fx.sfx("pickup" if reason == "extract" else "enemy_die", 0.0)
+		fx.sfx("pickup" if reason in ["extract", "relic"] else "enemy_die", 0.0)
 	print("DEEPFALL_RUN_CARD reason=%s depth=%d kills=%d ore=%d mined=%d props=%d" % [
 		reason, _max_depth, kills, ore_collected, _mined_cells.size(), _props_smashed])
 
@@ -10251,6 +10656,18 @@ func _wz_spawn_features() -> void:
 			ftn.position = Vector2(cx, floor_y - 32.0)
 			add_child(ftn)
 			_wz_feature_nodes.append(ftn)
+	# Relic spine (system 9): the pedestal on the exit room's far
+	# side. Full (gem on top) while the relic is in the chamber,
+	# empty once it is held or recovered. Tracked so the grab can
+	# swap the texture; freed with the other feature nodes.
+	_relic_pedestal_node = null
+	if wz.relic_cell.x >= 0:
+		var ped := Sprite2D.new()
+		ped.texture = load("res://assets/items/relic_pedestal.png" if wz.relic_state == "chamber" else "res://assets/items/relic_pedestal_empty.png")
+		ped.position = Vector2((wz.relic_cell.x + 0.5) * TILE, (wz.relic_cell.y + 1) * TILE - 32.0)
+		add_child(ped)
+		_wz_feature_nodes.append(ped)
+		_relic_pedestal_node = ped
 	# The pup waits at its den — never in test runs (P11 safety:
 	# no follower physics in selftests).
 	if not _wz_headless_test():
@@ -10304,6 +10721,9 @@ func _wz_tick(delta: float) -> void:
 		var dc: Vector2i = pet.cell()
 		if maxi(absi(dc.x - pc.x), absi(dc.y - pc.y)) <= 1:
 			_wz_interact_hint = "  X tame"
+	# Relic spine: the pedestal outranks the shops in the hint.
+	if _wz_interact_hint == "" and wz.relic_near(pc):
+		_wz_interact_hint = "  X take relic"
 	if _wz_interact_hint == "" and wz.feature_near(pc) != null:
 		_wz_interact_hint = "  X use"
 
@@ -10339,6 +10759,9 @@ func _wz_interact() -> void:
 				return
 			log_event("Your pup wags its tail.")
 			return
+	# Relic spine: the pedestal is an interactable like the shops.
+	if _relic_try_grab():
+		return
 	var feat = wz.feature_near(pc)
 	if feat == null:
 		return
@@ -10503,6 +10926,7 @@ func _use_item(item: String) -> void:
 func _dump_wazhack() -> void:
 	print("WAZHACK seed=%d hunger=%.1f level=%d" % [run_seed, wz.hunger, wz.level])
 	print("WAZHACK traps=%d shops=%d pet_den=%s rumours=%d" % [wz.traps.size(), wz.shops.size(), str(wz.pet_den_cell), wz.rumours.size()])
+	print("WAZHACK relic state=%s cell=%s warden=%s" % [wz.relic_state, str(wz.relic_cell), str(wz.warden_cell)])
 	for t in wz.traps:
 		print("WAZHACK_TRAP cell=%s kind=%s revealed=%s" % [str(t["cell"]), String(t["kind"]), str(bool(t["revealed"]))])
 	for s in wz.shops:
@@ -10753,6 +11177,9 @@ func _run_selftest_wazhack() -> void:
 	var snap_speed: float = player.speed_mult
 	var snap_kills: int = kills
 	var snap_class: String = player.class_id
+	var snap_world: int = current_world
+	var snap_skeleton: bool = skeleton_unlocked
+	var snap_extracted: bool = extracted
 	# every check runs on a fresh deterministic roll, then restore
 	wz.new_run(data["rooms"])
 	# 1. hunger drain: 100 -> 98 over 10 s
@@ -10935,13 +11362,15 @@ func _run_selftest_wazhack() -> void:
 	else:
 		failed += 1
 		print("DEEPFALL_WAZHACK_SELFTEST FAIL save_roundtrip")
-	# 14. rumours: 43 lines from the file, 23 true / 12 false / 8 unhelpful
+	# 14. rumours: 49 lines from the file, 28 true / 13 false / 8 unhelpful
+	# (relic spine adds 6: Warden, climb, hunger, anchor, two wins
+	# as true, and the amber-bribe lie as false)
 	var rc: Dictionary = wz.rumour_counts()
-	if wz.rumours.size() == 43 and int(rc["t"]) == 23 and int(rc["f"]) == 12 and int(rc["u"]) == 8:
+	if wz.rumours.size() == 49 and int(rc["t"]) == 28 and int(rc["f"]) == 13 and int(rc["u"]) == 8:
 		passed += 1
 	else:
 		failed += 1
-		print("DEEPFALL_WAZHACK_SELFTEST FAIL rumours n=%d counts=%s (expect 43, 23/12/8)" % [wz.rumours.size(), str(rc)])
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL rumours n=%d counts=%s (expect 49, 28/13/8)" % [wz.rumours.size(), str(rc)])
 	# 15. drop roll deterministic by spawn_id (ghoul id 6)
 	var dr: Array = wz.roll_drop("miner-ghoul", 6)
 	var dr_expect := [["coins", 1], ["meat", 1], ["scroll_magic_mapping", 1]]
@@ -10993,6 +11422,132 @@ func _run_selftest_wazhack() -> void:
 	else:
 		failed += 1
 		print("DEEPFALL_WAZHACK_SELFTEST FAIL shop coins=%d bread=%d gold=%d" % [int(inv["coins"]), int(inv["bread"]), int(inv["gold"])])
+	# 19. relic chamber: pedestal + Warden cells are real floor
+	# cells in the exit room (rooms[size-1], the rightmost --
+	# map_gen's exit_room), distinct, in bounds
+	var exit_idx: int = (data["rooms"] as Array).size() - 1
+	var ch_ok: bool = wz.relic_cell.x >= 0 and wz.warden_cell.x >= 0
+	ch_ok = ch_ok and wz.room_index(wz.relic_cell) == exit_idx and wz.room_index(wz.warden_cell) == exit_idx
+	ch_ok = ch_ok and wz.relic_cell != wz.warden_cell
+	for rc2 in [wz.relic_cell, wz.warden_cell]:
+		# chamber floor: air or one-way platform over solid, same
+		# rule as wz._is_chamber_floor_cell (ledge-covered rows)
+		if (int(fg[rc2.y][rc2.x]) != 0 and int(fg[rc2.y][rc2.x]) != 7) or int(fg[rc2.y + 1][rc2.x]) == 0:
+			ch_ok = false
+	if ch_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_chamber relic=%s warden=%s exit_idx=%d" % [str(wz.relic_cell), str(wz.warden_cell), exit_idx])
+	# 20. grab: X at the pedestal sets relic_held, flips the goal,
+	# and empties the pedestal
+	player.position = Vector2((wz.relic_cell.x + 0.5) * TILE, (wz.relic_cell.y + 0.5) * TILE)
+	player.vel = Vector2.ZERO
+	var grab_ok: bool = _relic_try_grab() and wz.relic_held and wz.relic_state == "held"
+	grab_ok = grab_ok and _relic_pedestal_node != null and is_instance_valid(_relic_pedestal_node) and String(_relic_pedestal_node.texture.resource_path) == "res://assets/items/relic_pedestal_empty.png"
+	if grab_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_grab held=%s state=%s" % [str(wz.relic_held), wz.relic_state])
+	# 21. hunger x1.5 while held: 100 -> 97 over 10 s (0.2 * 1.5 * 10)
+	wz.hunger = 100.0
+	wz.tick(10.0)
+	if absf(wz.hunger - 97.0) < 0.01:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_hunger=%.2f (expect 97.00)" % wz.hunger)
+	wz.hunger = 100.0
+	# 22. anchor: teleport is refused while held, works once dropped
+	var anchor_pos: Vector2 = player.position
+	var anchor_ok: bool = not wz._teleport_player() and player.position == anchor_pos
+	wz.drop_relic()
+	anchor_ok = anchor_ok and wz._teleport_player() and player.position != anchor_pos
+	wz.grab_relic()
+	if anchor_ok and wz.relic_held:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_anchor blocked=%s pos=%s held=%s" % [str(not wz._teleport_player()), str(player.position), str(wz.relic_held)])
+	# 23. save round-trip: held state + cells survive; an old
+	# v2.1 wazhack dict (no relic keys) loads chamber defaults
+	var rs1: Dictionary = wz.to_save()
+	var rwz2 = WAZHACK_SCRIPT.new()
+	rwz2.from_save(rs1)
+	var rsave_ok: bool = String(rs1.get("relic_state", "?")) == "held" and rwz2.relic_state == "held" and rwz2.relic_held and rwz2.relic_cell == wz.relic_cell
+	var rwz3 = WAZHACK_SCRIPT.new()
+	rwz3.from_save({"hunger": 50.0})
+	rsave_ok = rsave_ok and rwz3.relic_state == "chamber" and not rwz3.relic_held
+	if rsave_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_save state=%s cell=%s old=%s" % [String(rs1.get("relic_state", "?")), str(rs1.get("relic_cell", "?")), rwz3.relic_state])
+	# 24. true win: spawn chamber with the relic -> RELIC RECOVERED
+	player.position = Vector2((int(data["spawn"].x) + 0.5) * TILE, (int(data["spawn"].y) + 0.5) * TILE)
+	player.vel = Vector2.ZERO
+	_card_reason = ""
+	_check_relic_win(player.cell())
+	var win_ok: bool = relic_recovered and wz.relic_state == "recovered" and not wz.relic_held and _card_title_for("relic") == "RELIC RECOVERED" and _card_title_for("extract") == "EXTRACTED!"
+	if win_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_win recovered=%s state=%s" % [str(relic_recovered), wz.relic_state])
+	# restore the held state for the remaining checks (test-only:
+	# the run card never opens here, _cards_enabled is false)
+	relic_recovered = false
+	_card_reason = ""
+	wz.relic_state = "held"
+	wz.relic_held = true
+	# 25. escort: one hunter spawns near the bearer, aggro 900
+	var esc_ok: bool = _spawn_relic_escort()
+	var esc_e: Node2D = null
+	if esc_ok and not _relic_escorts.is_empty():
+		esc_e = _relic_escorts[_relic_escorts.size() - 1]
+		esc_ok = esc_e != null and String(esc_e.slug) in ["skeleton-warrior", "grave-revenant"] and absf(float(esc_e.aggro_range) - 900.0) < 0.01
+	if esc_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_escort spawned=%s" % str(esc_ok))
+	if esc_e != null:
+		enemies.erase(esc_e)
+		_relic_escorts.erase(esc_e)
+		esc_e.queue_free()
+	# 26. shallow extract unchanged: no relic -> extract, no win
+	wz.drop_relic()
+	extracted = false
+	_extract_saved = false
+	current_world = WORLD_VOID
+	player.position = Vector2((int(data["exit"].x) + 0.5) * TILE, (int(data["exit"].y) + 0.5) * TILE)
+	player.vel = Vector2.ZERO
+	_check_extract(player.cell())
+	var shallow_ok: bool = extracted and not relic_recovered and wz.relic_state == "chamber"
+	extracted = false
+	_extract_saved = false
+	current_world = snap_world
+	if shallow_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL shallow_extract extracted=%s recovered=%s state=%s" % [str(extracted), str(relic_recovered), wz.relic_state])
+	# 27. chamber guard: reuses the relic-warden slug with the
+	# spine's overrides -- HP 300, melee 25, slam wind-up x2
+	_spawn_chamber_warden()
+	var w_ok: bool = _relic_warden != null and is_instance_valid(_relic_warden)
+	if w_ok:
+		w_ok = int(_relic_warden.max_hp) == 300 and int(_relic_warden.damage) == 25 and absf(float(_relic_warden.windup_mult) - 2.0) < 0.01 and String(_relic_warden.slug) == "relic-warden"
+	if w_ok:
+		passed += 1
+	else:
+		failed += 1
+		print("DEEPFALL_WAZHACK_SELFTEST FAIL relic_warden spawned=%s" % str(w_ok))
+	if _relic_warden != null and is_instance_valid(_relic_warden):
+		enemies.erase(_relic_warden)
+		_relic_warden.queue_free()
+		_relic_warden = null
 	# restore everything the checks touched
 	for k in snap_inv.keys():
 		inv[k] = snap_inv[k]
@@ -11003,6 +11558,19 @@ func _run_selftest_wazhack() -> void:
 	player.modulate = Color(1, 1, 1, 1)
 	player.sleeping = false
 	kills = snap_kills
+	current_world = snap_world
+	skeleton_unlocked = snap_skeleton
+	extracted = snap_extracted
+	_extract_saved = false
+	relic_recovered = false
+	_relic_saved = false
+	_card_reason = ""
+	_card_pending = 0.0
+	_relic_warden = null
+	_relic_warden_slain = false
+	_relic_escorts.clear()
+	_relic_escort_next = 0.0
+	_relic_escort_spawns = 0
 	wz.from_save(snap_wz)
 	wz._restored = false
-	print("DEEPFALL_WAZHACK_SELFTEST done pass=%d fail=%d (expect 18, 0)" % [passed, failed])
+	print("DEEPFALL_WAZHACK_SELFTEST done pass=%d fail=%d (expect 27, 0)" % [passed, failed])

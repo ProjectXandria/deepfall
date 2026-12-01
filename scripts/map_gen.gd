@@ -11,6 +11,12 @@
 extends RefCounted
 class_name DeepfallMapGen
 
+# Chunk streaming (2026-11-25, spike): generate() is split into a
+# STRUCTURE pass (same RNG stream, same world, on a byte bitmap) and a
+# per-chunk STAMP pass (no RNG, pure geometry + recorded footprints).
+# generate(seed) still returns the identical world — the split is proven
+# by the chunk spike harness (tools/chunk_spike_harness.gd), not assumed.
+# Design: CHUNK-STREAMING-DESIGN.md in the worktree root.
 # Phase 14: much larger world — same structured room+corridor
 # algorithm (rooms, spanning-tree corridors, loop corridors), just
 # a bigger map. The structure is what keeps it from being noise:
@@ -56,6 +62,12 @@ const TILE_CRYSTAL := 15
 const TILE_EMBER := 16
 const TILE_BOSS_ROCK := 17
 
+# Chunk-streaming gen chunk size (see design §2): 64x64 cells.
+# Rooms are 6-20 wide, 5-12 tall, so a 64-chunk usually holds whole
+# rooms; 4200x1200 tiles into 66x19 = 1254 chunks; radius 1 (3x3)
+# holds 36,864 cells — less than today's full 90,000-cell world.
+const GEN_CHUNK := 64
+
 # Depth bands. y0 inclusive, y1 exclusive. "ore" is the precious ore
 # this band's veins place (0 = none); "hard" is the mining hits for
 # the band's rock (main.gd mirrors it in _hits_for_tile); "foes" is
@@ -85,15 +97,190 @@ static func biome_for_y(y: int) -> Dictionary:
 static func ore_for_biome(y: int) -> int:
 	return int(biome_for_y(y)["ore"])
 
-static func generate(seed: int) -> Dictionary:
+static func gen_chunk_cols() -> int:
+	return (W + GEN_CHUNK - 1) / GEN_CHUNK
+
+static func gen_chunk_rows() -> int:
+	return (H + GEN_CHUNK - 1) / GEN_CHUNK
+
+static func gen_chunk_id(cx: int, cy: int) -> int:
+	return cy * gen_chunk_cols() + cx
+
+static func gen_chunk_rect(cx: int, cy: int) -> Array:
+	var x0: int = cx * GEN_CHUNK
+	var y0: int = cy * GEN_CHUNK
+	return [x0, y0, mini(x0 + GEN_CHUNK, W), mini(y0 + GEN_CHUNK, H)]
+
+# --- Chunk-streaming bitmap -------------------------------------------
+# A byte grid with a world-space origin, so the structure pass and the
+# chunk pass share the same carve code. PackedByteArray is copy-on-write
+# in GDScript 4: passing it to a helper and writing through the
+# parameter would silently copy it and lose the writes. The wrapper
+# object owns the only reference, so writes through its methods land.
+# get() returns -1 outside the window; set() clips outside silently
+# (the original carve code relies on in-bounds geometry plus the
+# corridor <W/<H guards, which clipping subsumes).
+class _Bitmap:
+	var w: int
+	var h: int
+	var ox: int
+	var oy: int
+	var d: PackedByteArray
+
+	func _init(p_w: int, p_h: int, p_ox: int, p_oy: int, fill: int) -> void:
+		w = p_w
+		h = p_h
+		ox = p_ox
+		oy = p_oy
+		d = PackedByteArray()
+		d.resize(w * h)
+		d.fill(fill)
+
+	func at(x: int, y: int) -> int:
+		var lx: int = x - ox
+		var ly: int = y - oy
+		if lx < 0 or lx >= w or ly < 0 or ly >= h:
+			return -1
+		return d[ly * w + lx]
+
+	func put(x: int, y: int, v: int) -> void:
+		var lx: int = x - ox
+		var ly: int = y - oy
+		if lx < 0 or lx >= w or ly < 0 or ly >= h:
+			return
+		d[ly * w + lx] = v
+
+# --- Shared carve helpers (structure pass + chunk pass) -----------------
+# Each takes the bitmap and world-space geometry, exactly as the
+# original inline code did. The corridor helper returns its vertical
+# leg [bx, lo, hi] for the ledge pass (the original appended it to
+# vlegs inside the lambda).
+
+static func _carve_room_into(bm: _Bitmap, r: Array) -> void:
+	# Loops are clipped to the bitmap window: the structure pass
+	# covers the whole world (no-op clip), a chunk pass only stamps
+	# the intersection. Without this, a chunk gen pays for the full
+	# geometry of every room/corridor/leg (first spike run: 23.6 ms
+	# mean per chunk, worst 30.5 ms — over the 8 ms frame budget).
+	for yy in range(maxi(int(r[1]), bm.oy), mini(int(r[1]) + int(r[3]) - 1, bm.oy + bm.h)):  # leave bottom row solid = floor
+		for xx in range(maxi(int(r[0]), bm.ox), mini(int(r[0]) + int(r[2]), bm.ox + bm.w)):
+			bm.put(xx, yy, AIR)
+
+static func _carve_arena_into(bm: _Bitmap, a: Dictionary) -> void:
+	var arena_x: int = a["x"]
+	var arena_y: int = a["y"]
+	var arena_w: int = a["w"]
+	var arena_h: int = a["h"]
+	var shaft_x: int = a["shaft_x"]
+	var shaft_top: int = a["shaft_top"]
+	var gate_y: int = a["gate_y"]
+	for yy in range(maxi(arena_y, bm.oy), mini(arena_y + arena_h - 1, bm.oy + bm.h)):  # leave floor row solid
+		for xx in range(maxi(arena_x, bm.ox), mini(arena_x + arena_w, bm.ox + bm.w)):
+			bm.put(xx, yy, AIR)
+	for xx in range(maxi(arena_x, bm.ox), mini(arena_x + arena_w, bm.ox + bm.w)):
+		bm.put(xx, arena_y + arena_h - 1, 8)  # brick floor
+	# Obsidian pillars (cover, not blockers): 3 tall from the floor.
+	for px in [arena_x + 6, arena_x + arena_w - 7]:
+		for py in range(maxi(arena_y + arena_h - 4, bm.oy), mini(arena_y + arena_h - 1, bm.oy + bm.h)):
+			bm.put(px, py, 12)
+	# Entry shaft: 3-wide air from the boss band down to the gate.
+	for yy in range(maxi(shaft_top, bm.oy), mini(gate_y, bm.oy + bm.h)):
+		for dx in range(3):
+			bm.put(shaft_x + dx, yy, AIR)
+	# Gate: 3 boss-rock cells across the shaft mouth.
+	for dx in range(3):
+		bm.put(shaft_x + dx, gate_y, TILE_BOSS_ROCK)
+
+static func _carve_corridor_into(bm: _Bitmap, a: Array, b: Array) -> Array:
+	var ax: int = int(a[0]) + int(a[2]) / 2
+	var ay: int = int(a[1]) + int(a[3]) / 2
+	var bx: int = int(b[0]) + int(b[2]) / 2
+	var by: int = int(b[1]) + int(b[3]) / 2
+	# W3: record the vertical leg (3-wide shaft at bx..bx+2,
+	# rows min(ay,by)..max(ay,by)) so climb ledges can be added
+	# after all carving, including repair corridors.
+	var leg: Array = [bx, mini(ay, by), maxi(ay, by)]
+	for xx in range(maxi(min(ax, bx), bm.ox), mini(max(ax, bx) + 1, bm.ox + bm.w)):
+		for dy in range(3):
+			if ay + dy < H:
+				bm.put(xx, ay + dy, AIR)
+	for yy in range(maxi(min(ay, by), bm.oy), mini(max(ay, by) + 1, bm.oy + bm.h)):
+		for dx in range(3):
+			if bx + dx < W:
+				bm.put(bx + dx, yy, AIR)
+	return leg
+
+static func _floor_guard_into(bm: _Bitmap, spawn_room: Array, spawn: Vector2i, exit_room: Array, exit_cell: Vector2i) -> void:
+	for pair in [[spawn_room, spawn], [exit_room, exit_cell]]:
+		var rm: Array = pair[0]
+		var anchor: Vector2i = pair[1]
+		var fy: int = anchor.y + 1
+		for fxx in range(anchor.x - 1, anchor.x + 2):
+			if fxx >= 0 and fxx < W and fy >= 0 and fy < H and bm.at(fxx, fy) == AIR:
+				bm.put(fxx, fy, 3)
+		for fxx in range(int(rm[0]), int(rm[0]) + int(rm[2])):
+			if fxx >= 0 and fxx < W and fy >= 0 and fy < H and bm.at(fxx, fy) == AIR:
+				bm.put(fxx, fy, PLATFORM)
+
+static func _apply_ledges_into(bm: _Bitmap, vlegs: Array, seed: int) -> int:
+	# W3: climb ledges in every vertical corridor leg. Fully
+	# deterministic geometry — NO rng calls, so the RNG stream for
+	# ore/coal/wood is untouched. Ledges only replace AIR (never
+	# solid or ore), and flood-fill treats PLATFORM as traversable.
+	# (seed is unused here; kept in the signature so the call reads
+	# like the original pass, which also took no rng.)
+	var ledge_count := 0
+	for leg in vlegs:
+		var lbx: int = leg[0]
+		# Ledge cells span [lbx, lbx+2]; skip legs outside the window
+		# (a chunk holds ~1/3 of legs by x — the rest cost a scan).
+		if lbx + 2 < bm.ox or lbx >= bm.ox + bm.w:
+			continue
+		var ltop: int = leg[1]
+		var lbot: int = leg[2]
+		for p in range(maxi(ltop + 3, bm.oy), mini(lbot + 3, bm.oy + bm.h)):
+			if p < 0 or p >= H:
+				continue
+			var lx0: int = lbx if (p % 2 == 0) else lbx + 1
+			for ldx in range(2):
+				var lxx: int = lx0 + ldx
+				if lxx >= 0 and lxx < W and bm.at(lxx, p) == AIR:
+					bm.put(lxx, p, PLATFORM)
+					ledge_count += 1
+	return ledge_count
+
+# Flood fill from spawn over air + platforms, on the bitmap.
+# Returns the seen Dictionary (same shape as the original closure).
+static func _flood_reachable(bm: _Bitmap, spawn: Vector2i) -> Dictionary:
+	var seen := {}
+	var stack: Array = [spawn]
+	while not stack.is_empty():
+		var c: Vector2i = stack.pop_back()
+		if seen.has(c) or c.x < 0 or c.x >= W or c.y < 0 or c.y >= H:
+			continue
+		var t: int = bm.at(c.x, c.y)
+		if t != AIR and t != PLATFORM:
+			continue
+		seen[c] = true
+		stack.append(Vector2i(c.x + 1, c.y))
+		stack.append(Vector2i(c.x - 1, c.y))
+		stack.append(Vector2i(c.x, c.y + 1))
+		stack.append(Vector2i(c.x, c.y - 1))
+	return seen
+
+# --- STRUCTURE PASS -----------------------------------------------------
+# Runs the exact RNG stream of the old generate(), on a transient byte
+# bitmap instead of nested fg/wall Arrays, and records everything a
+# chunk needs as lists. The bitmap is FREED when this returns (it is a
+# local); generate_chunk() stamps from the lists only, so the chunk
+# proof is real. Return dict keys mirror generate()'s, plus the
+# chunk-streaming lists (corridors, repair_corridors, footprints,
+# mask assignments, arena_repaired).
+static func generate_structure(seed: int) -> Dictionary:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = seed
-	var fg: Array = []
-	var wall: Array = []
-	for _y in range(H):
-		var fr: Array = []; fr.resize(W); fr.fill(3)  # stone default
-		var wr: Array = []; wr.resize(W); wr.fill(0)
-		fg.append(fr); wall.append(wr)
+	# The bitmap starts as the old fg did: stone default.
+	var bm := _Bitmap.new(W, H, 0, 0, 3)
 	# --- rooms (non-overlapping, sorted left -> right) ---
 	# Playtest fix wave 2: room count / size / loop count roll per
 	# seed (see the H comment above) — no two caves share the same
@@ -115,7 +302,8 @@ static func generate(seed: int) -> Dictionary:
 		var overlap := false
 		for o in rooms:
 			if not (rx > o[0] + o[2] + 1 or rx + rw < o[0] - 1 or ry > o[1] + o[3] + 1 or ry + rh < o[1] - 1):
-				overlap = true; break
+				overlap = true
+				break
 		if overlap:
 			continue
 		rooms.append([rx, ry, rw, rh])
@@ -158,6 +346,8 @@ static func generate(seed: int) -> Dictionary:
 	var shaft_top: int = int(BIOMES[4]["y0"]) - 2
 	var gate_y: int = arena_y - 1
 	var arena_rect: Array = [arena_x, arena_y, arena_w, arena_h]
+	var arena: Dictionary = {"x": arena_x, "y": arena_y, "w": arena_w,
+		"h": arena_h, "shaft_x": shaft_x, "shaft_top": shaft_top, "gate_y": gate_y}
 	var arena_room_indices: Array = []
 	for ri in range(rooms.size()):
 		var rr: Array = rooms[ri]
@@ -166,47 +356,21 @@ static func generate(seed: int) -> Dictionary:
 		if hits_arena or hits_shaft:
 			arena_room_indices.append(ri)
 	var boss_spawn := Vector2i(arena_x + arena_w / 2, arena_y + arena_h - 2)
-	var carve_arena := func() -> void:
-		for yy in range(arena_y, arena_y + arena_h - 1):  # leave floor row solid
-			for xx in range(arena_x, arena_x + arena_w):
-				fg[yy][xx] = AIR
-		for xx in range(arena_x, arena_x + arena_w):
-			fg[arena_y + arena_h - 1][xx] = 8  # brick floor
-		# Obsidian pillars (cover, not blockers): 3 tall from the floor.
-		for px in [arena_x + 6, arena_x + arena_w - 7]:
-			for py in range(arena_y + arena_h - 4, arena_y + arena_h - 1):
-				fg[py][px] = 12
-		# Entry shaft: 3-wide air from the boss band down to the gate.
-		for yy in range(shaft_top, gate_y):
-			for dx in range(3):
-				fg[yy][shaft_x + dx] = AIR
-		# Gate: 3 boss-rock cells across the shaft mouth.
-		for dx in range(3):
-			fg[gate_y][shaft_x + dx] = TILE_BOSS_ROCK
-	var carve_room := func(r: Array) -> void:
-		for yy in range(r[1], r[1] + r[3] - 1):  # leave bottom row solid = floor
-			for xx in range(r[0], r[0] + r[2]):
-				fg[yy][xx] = AIR
-	# W3: vertical legs recorded by the corridor lambda (see below).
+	# Corridor calls are recorded in order (a, b room rects) so the
+	# chunk pass can replay them in the same order. vlegs (vertical
+	# legs, for ledges) are recorded alongside, as before.
+	# repair_corridor_start = index of the first corridor added by
+	# the repair phases (they stamp AFTER the veins — see design
+	# §4b — so the chunk pass must replay them late, not early).
+	var corridors: Array = []
 	var vlegs: Array = []
-	var corridor := func(a: Array, b: Array) -> void:
-		var ax: int = int(a[0]) + int(a[2]) / 2; var ay: int = int(a[1]) + int(a[3]) / 2
-		var bx: int = int(b[0]) + int(b[2]) / 2; var by: int = int(b[1]) + int(b[3]) / 2
-		# W3: record the vertical leg (3-wide shaft at bx..bx+2,
-		# rows min(ay,by)..max(ay,by)) so climb ledges can be added
-		# after all carving, including repair corridors.
-		vlegs.append([bx, mini(ay, by), maxi(ay, by)])
-		for xx in range(min(ax, bx), max(ax, bx) + 1):
-			for dy in range(3):
-				if ay + dy < H:
-					fg[ay + dy][xx] = AIR
-		for yy in range(min(ay, by), max(ay, by) + 1):
-			for dx in range(3):
-				if bx + dx < W:
-					fg[yy][bx + dx] = AIR
+	var _carve_corridor := func(a: Array, b: Array) -> void:
+		var leg: Array = _carve_corridor_into(bm, a, b)
+		vlegs.append(leg)
+		corridors.append([a, b])
 	for r in rooms:
-		carve_room.call(r)
-	carve_arena.call()
+		_carve_room_into(bm, r)
+	_carve_arena_into(bm, arena)
 	# --- spanning tree + 8 loop corridors ---
 	var connected: Array = [spawn_room]
 	for r in rooms.slice(1):
@@ -215,14 +379,15 @@ static func generate(seed: int) -> Dictionary:
 		for o in connected:
 			var d: int = abs(int(o[0]) - int(r[0])) + abs(int(o[1]) - int(r[1]))
 			if d < best:
-				best = d; near = o
-		corridor.call(near, r)
+				best = d
+				near = o
+		_carve_corridor.call(near, r)
 		connected.append(r)
 	for _i in range(loop_corridors):
 		var a: Array = rooms[rng.randi_range(0, rooms.size() - 1)]
 		var b: Array = rooms[rng.randi_range(0, rooms.size() - 1)]
 		if abs(a[0] - b[0]) > 20:
-			corridor.call(a, b)
+			_carve_corridor.call(a, b)
 	# Connect the arena shaft to the nearest room (its top is a 3x3
 	# pseudo-room at the shaft mouth), then re-apply the arena: a
 	# corridor leg can sever its floor/pillars/gate, same as the exit
@@ -234,8 +399,8 @@ static func generate(seed: int) -> Dictionary:
 		if d < bestd:
 			bestd = d
 			nearest = r
-	corridor.call(nearest, [shaft_x - 1, shaft_top - 1, 3, 3])
-	carve_arena.call()
+	_carve_corridor.call(nearest, [shaft_x - 1, shaft_top - 1, 3, 3])
+	_carve_arena_into(bm, arena)
 	# --- platforms in tall rooms ---
 	# (Shift I: these runs are recorded so the mask can gate ~1/3 of
 	# them. The W3 climb ledges and the floor-guard platforms below
@@ -247,16 +412,26 @@ static func generate(seed: int) -> Dictionary:
 			var px: int = int(r[0]) + 2
 			while px < r[0] + r[2] - 2:
 				var py: int = int(r[1]) + 3
-				if fg[py][px] == AIR and not (px >= arena_x and px < arena_x + arena_w and py >= arena_y and py < arena_y + arena_h):
+				if bm.at(px, py) == AIR and not (px >= arena_x and px < arena_x + arena_w and py >= arena_y and py < arena_y + arena_h):
 					var run: Array = []
 					for dx in range(3):
 						if px + dx < r[0] + r[2]:
-							fg[py][px + dx] = PLATFORM
+							bm.put(px + dx, py, PLATFORM)
 							run.append(Vector2i(px + dx, py))
 					if not run.is_empty():
 						tall_platform_runs.append(run)
 				px += 5
 	# --- ore veins: connected random walks in solid cells above rooms ---
+	# Footprints are recorded per chunk (chunk id -> flat [x, y, tile]
+	# triples) so the chunk pass stamps them without replaying RNG.
+	# The walks run against the bitmap exactly as they ran against fg:
+	# rooms+arena+corridors+platforms, pre-repair, pre-floor-guard.
+	var ore_fp_by_chunk := {}
+	var _fp_put := func(fp: Dictionary, x: int, y: int, tile: int) -> void:
+		var cid: int = gen_chunk_id(x / GEN_CHUNK, y / GEN_CHUNK)
+		if not fp.has(cid):
+			fp[cid] = []
+		(fp[cid] as Array).append([x, y, tile])
 	var ore_count := 0
 	for i in range(rooms.size()):
 		if i == spawn_idx:
@@ -276,7 +451,7 @@ static func generate(seed: int) -> Dictionary:
 			# stays BOTH, so only amber cells are recorded.
 			var vein_cells: Array = []
 			for _s in range(rng.randi_range(4, 9)):
-				if vx >= 0 and vx < W and vy >= 0 and vy < H and fg[vy][vx] != AIR and fg[vy][vx] != PLATFORM:
+				if vx >= 0 and vx < W and vy >= 0 and vy < H and bm.at(vx, vy) != AIR and bm.at(vx, vy) != PLATFORM:
 					# Depth-biomes chunk: the ore TYPE is a pure
 					# function of the cell's y band (ore_for_biome):
 					# none shallow, gold in Fungal, amber in
@@ -285,8 +460,9 @@ static func generate(seed: int) -> Dictionary:
 					# continues as before.
 					var band_ore: int = ore_for_biome(vy)
 					if band_ore != 0:
-						fg[vy][vx] = band_ore
+						bm.put(vx, vy, band_ore)
 						ore_count += 1
+						_fp_put.call(ore_fp_by_chunk, vx, vy, band_ore)
 						if band_ore == 5:
 							vein_cells.append(Vector2i(vx, vy))
 				vx += rng.randi_range(-1, 1)
@@ -310,26 +486,30 @@ static func generate(seed: int) -> Dictionary:
 			if _idx != spawn_idx and not (_idx in arena_room_indices):
 				return rooms[_idx]
 		return rooms[1] if spawn_idx != 1 else rooms[2]
+	var coal_fp_by_chunk := {}
 	var coal_count := 0
 	for _cv in range(66):
 		var cr: Array = _pick_vein_room.call()
 		var cx: int = int(cr[0]) + rng.randi_range(0, int(cr[2]) - 1)
 		var cy: int = int(cr[1]) - 1
 		for _s in range(rng.randi_range(4, 7)):
-			if cx >= 0 and cx < W and cy >= 0 and cy < H and fg[cy][cx] != AIR and fg[cy][cx] != PLATFORM and fg[cy][cx] != 4 and fg[cy][cx] != 5 and fg[cy][cx] != 13:
-				fg[cy][cx] = 13
+			if cx >= 0 and cx < W and cy >= 0 and cy < H and bm.at(cx, cy) != AIR and bm.at(cx, cy) != PLATFORM and bm.at(cx, cy) != 4 and bm.at(cx, cy) != 5 and bm.at(cx, cy) != 13:
+				bm.put(cx, cy, 13)
 				coal_count += 1
+				_fp_put.call(coal_fp_by_chunk, cx, cy, 13)
 			cx += rng.randi_range(-1, 1)
 			cy += rng.randi_range(-1, 1)
+	var wood_fp_by_chunk := {}
 	var wood_count := 0
 	for _wv in range(84):
 		var wr2: Array = _pick_vein_room.call()
 		var wx: int = int(wr2[0]) + rng.randi_range(0, int(wr2[2]) - 1)
 		var wy: int = int(wr2[1]) - 1
 		for _s in range(rng.randi_range(6, 10)):
-			if wx >= 0 and wx < W and wy >= 0 and wy < H and fg[wy][wx] != AIR and fg[wy][wx] != PLATFORM and fg[wy][wx] != 4 and fg[wy][wx] != 5 and fg[wy][wx] != 13 and fg[wy][wx] != 6:
-				fg[wy][wx] = 6
+			if wx >= 0 and wx < W and wy >= 0 and wy < H and bm.at(wx, wy) != AIR and bm.at(wx, wy) != PLATFORM and bm.at(wx, wy) != 4 and bm.at(wx, wy) != 5 and bm.at(wx, wy) != 13 and bm.at(wx, wy) != 6:
+				bm.put(wx, wy, 6)
 				wood_count += 1
+				_fp_put.call(wood_fp_by_chunk, wx, wy, 6)
 			wx += rng.randi_range(-1, 1)
 			wy += rng.randi_range(-1, 1)
 	# --- spawn / exit ---
@@ -340,7 +520,7 @@ static func generate(seed: int) -> Dictionary:
 	var exit_cell := Vector2i(exit_room[0] + exit_room[2] / 2, exit_room[1] + exit_room[3] - 2)
 	# brick floor under the exit room
 	for xx in range(exit_room[0], exit_room[0] + exit_room[2]):
-		fg[exit_room[1] + exit_room[3] - 1][xx] = 8
+		bm.put(xx, exit_room[1] + exit_room[3] - 1, 8)
 	# --- Phase 14: spawn/exit floor guarantee. A corridor's vertical
 	# leg can carve the spawn/exit room's floor row (it drops to a
 	# lower room through the floor), leaving the player spawning over
@@ -353,34 +533,9 @@ static func generate(seed: int) -> Dictionary:
 	# stand on it, and the corridor below stays open — platforms are
 	# flood-fill traversable, so this can never disconnect the world).
 	# Validation below measures the true final topology either way.
-	var _floor_guard := func() -> void:
-		for pair in [[spawn_room, spawn], [exit_room, exit_cell]]:
-			var rm: Array = pair[0]
-			var anchor: Vector2i = pair[1]
-			var fy: int = anchor.y + 1
-			for fxx in range(anchor.x - 1, anchor.x + 2):
-				if fxx >= 0 and fxx < W and fy >= 0 and fy < H and fg[fy][fxx] == AIR:
-					fg[fy][fxx] = 3
-			for fxx in range(int(rm[0]), int(rm[0]) + int(rm[2])):
-				if fxx >= 0 and fxx < W and fy >= 0 and fy < H and fg[fy][fxx] == AIR:
-					fg[fy][fxx] = PLATFORM
-	_floor_guard.call()
+	_floor_guard_into(bm, spawn_room, spawn, exit_room, exit_cell)
 	# --- validation: flood fill from spawn over air + platforms ---
-	var reachable := func() -> Dictionary:
-		var seen := {}
-		var stack: Array = [spawn]
-		while not stack.is_empty():
-			var c: Vector2i = stack.pop_back()
-			if seen.has(c) or c.x < 0 or c.x >= W or c.y < 0 or c.y >= H:
-				continue
-			var t: int = fg[c.y][c.x]
-			if t != AIR and t != PLATFORM:
-				continue
-			seen[c] = true
-			stack.append(Vector2i(c.x + 1, c.y)); stack.append(Vector2i(c.x - 1, c.y))
-			stack.append(Vector2i(c.x, c.y + 1)); stack.append(Vector2i(c.x, c.y - 1))
-		return seen
-	var seen: Dictionary = reachable.call()
+	var seen: Dictionary = _flood_reachable(bm, spawn)
 	var unreached: Array = []
 	for r in rooms:
 		var c := Vector2i(r[0] + r[2] / 2, r[1] + r[3] / 2)
@@ -401,6 +556,7 @@ static func generate(seed: int) -> Dictionary:
 	var _spawn_floor_row: int = int(spawn_room[1]) + int(spawn_room[3]) - 1
 	var _arena_floor_row: int = arena_y + arena_h - 1
 	var _ay: int = int(spawn_room[1]) + int(spawn_room[3]) / 2
+	var repair_corridor_start: int = corridors.size()
 	for r in unreached:  # repair: direct corridor from spawn room
 		var _by: int = int(r[1]) + int(r[3]) / 2
 		var _lo: int = mini(_ay, _by)
@@ -421,11 +577,11 @@ static func generate(seed: int) -> Dictionary:
 			elif not _blocked.call(int(r[0]) + int(r[2]) - 3):
 				_bx = int(r[0]) + int(r[2]) - 3
 		var _rb: Array = [_bx - int(r[2]) / 2, r[1], r[2], r[3]]
-		corridor.call(spawn_room, _rb)
+		_carve_corridor.call(spawn_room, _rb)
 	# The repair corridor can re-open the spawn floor the guard just
 	# filled, so re-apply the guard, then measure the true topology.
-	_floor_guard.call()
-	seen = reachable.call()
+	_floor_guard_into(bm, spawn_room, spawn, exit_room, exit_cell)
+	seen = _flood_reachable(bm, spawn)
 	var reached := 0
 	for r in rooms:
 		if seen.has(Vector2i(r[0] + r[2] / 2, r[1] + r[3] / 2)):
@@ -438,12 +594,14 @@ static func generate(seed: int) -> Dictionary:
 	# can carve through the gate row) and re-measure.
 	var arena_mouth := Vector2i(shaft_x + 1, gate_y - 1)
 	var arena_reached: bool = seen.has(arena_mouth)
+	var arena_repaired := false
 	if not arena_reached:
-		corridor.call(spawn_room, [shaft_x - 1, shaft_top - 1, 3, 3])
-		carve_arena.call()
-		_floor_guard.call()
-		seen = reachable.call()
+		_carve_corridor.call(spawn_room, [shaft_x - 1, shaft_top - 1, 3, 3])
+		_carve_arena_into(bm, arena)
+		_floor_guard_into(bm, spawn_room, spawn, exit_room, exit_cell)
+		seen = _flood_reachable(bm, spawn)
 		arena_reached = seen.has(arena_mouth)
+		arena_repaired = true
 		reached = 0
 		for r in rooms:
 			if seen.has(Vector2i(r[0] + r[2] / 2, r[1] + r[3] / 2)):
@@ -454,112 +612,336 @@ static func generate(seed: int) -> Dictionary:
 		var _uc := Vector2i(r[0] + r[2] / 2, r[1] + r[3] / 2)
 		if not seen.has(_uc):
 			print("DEEPFALL_W6_UNREACHED room=%s center=%s spawn=%s exit=%s" % [str(r), str(_uc), str(spawn), str(exit_cell)])
-	# --- W3: climb ledges in every vertical corridor leg. A leg is a
-	# 3-wide shaft; a single jump rises ~1.8 tiles (117 px), so a shaft
-	# of 2+ rows is unclimbable without mining — the bot fell 35 rows
-	# and camped the pit in every soak so far. Add stepped one-way
-	# platforms one row apart (64 px rise per hop, inside a single
-	# jump; a human can double-jump past every other step),
-	# alternating 2-wide left/right so a 1-wide gap always stays open
-	# for falling back down. Rows top+3..bot+2: the first step is one
-	# row above the lower corridor floor, the last one row above the
-	# upper corridor floor. Fully deterministic geometry — NO rng
-	# calls, so the RNG stream for ore/coal/wood is untouched and the
-	# READY line cannot move. Ledges only replace AIR (never solid or
-	# ore), and flood-fill treats PLATFORM as traversable, so the
-	# measured connected=true above cannot change either.
-	var ledge_count := 0
-	for leg in vlegs:
-		var lbx: int = leg[0]
-		var ltop: int = leg[1]
-		var lbot: int = leg[2]
-		for p in range(ltop + 3, lbot + 3):
-			if p < 0 or p >= H:
-				continue
-			var lx0: int = lbx if (p % 2 == 0) else lbx + 1
-			for ldx in range(2):
-				var lxx: int = lx0 + ldx
-				if lxx >= 0 and lxx < W and fg[p][lxx] == AIR:
-					fg[p][lxx] = PLATFORM
-					ledge_count += 1
+	# --- W3: climb ledges in every vertical corridor leg. ---
+	# Applied here (same point as the old generate()) so the bitmap
+	# matches the old fg at mask time: ledges only replace AIR, so
+	# they cannot change a mask survival check — but applying them
+	# makes the bitmap exactly the old fg at this point, no argument
+	# needed.
+	var ledge_count := _apply_ledges_into(bm, vlegs, seed)
 	print("DEEPFALL_W3_LEDGES legs=%d cells=%d" % [vlegs.size(), ledge_count])
-	# --- solid tile variety + wall grid (behind air only) ---
-	for yy in range(H):
-		for xx in range(W):
-			if fg[yy][xx] == 3:
-				if yy < 5:
-					fg[yy][xx] = 11 if (xx * 7 + yy) % 5 == 0 else 1
-				else:
-					# Depth-biomes chunk: the base rock is the biome's
-					# material (BIOMES rock), hash-picked per cell so
-					# a band reads as one family with variation.
-					# Moss clusters, not scattered singles: the
-					# condition depends on the 3x3 block, so a whole
-					# block turns mossy together (topology unchanged
-					# — still solid).
-					var h := (xx * 31 + yy * 17) % 20
-					var bx := xx / 3; var by := yy / 3
-					var brock: int = int(biome_for_y(yy)["rock"])
-					if brock == 3:
-						# Shallows keep the old behaviour.
-						if (bx * 7 + by * 11 + seed) % 10 == 0: fg[yy][xx] = 9
-						elif h == 1: fg[yy][xx] = 10
-						elif yy > H - 10 and h == 2: fg[yy][xx] = 12
-					elif brock == TILE_FUNGAL:
-						if (bx * 7 + by * 11 + seed) % 10 == 0: fg[yy][xx] = 9
-						elif h < 12: fg[yy][xx] = TILE_FUNGAL
-						elif h == 12: fg[yy][xx] = 10
-					elif brock == TILE_CRYSTAL:
-						if h < 14: fg[yy][xx] = TILE_CRYSTAL
-						elif h == 14: fg[yy][xx] = 9
-					elif brock == TILE_EMBER:
-						if h < 11: fg[yy][xx] = TILE_EMBER
-						elif h < 16: fg[yy][xx] = 12
-						elif h == 16: fg[yy][xx] = 10
-					else:  # boss band: solid boss-rock
-						fg[yy][xx] = TILE_BOSS_ROCK
-			if fg[yy][xx] == AIR or fg[yy][xx] == PLATFORM:
-				# dark wall below ~55% depth (was yy > 25 on a 45-row map)
-				wall[yy][xx] = 2 if yy > H * 0.56 else 1
-	# grass on the topmost solid row where the cell above is air
-	for yy in range(1, H):
-		for xx in range(W):
-			if fg[yy][xx] == 1 and fg[yy - 1][xx] == AIR:
-				fg[yy][xx] = 2
-	# --- Shift I: world mask (LAST draw — after the grass pass, so no
-	# earlier draw moves and the same seed still yields the same cave.
+	# --- Shift I: world mask assignments (draws in the old order) ---
 	# The mask is a pure function of the run seed: re-derived on load,
-	# never stored in the save.) ---
+	# never stored in the save. Recorded here as per-run / per-vein
+	# world ids (MASK_BOTH = ungated); the chunk pass applies them to
+	# surviving cells only (fg == 7 / fg == 5 in the chunk's final fg).
 	# ~1/3 of tall-room platform runs gated, half of those AMBER-only,
 	# half VOID-only; amber-ore veins split half/half per vein; the
 	# exit cell is VOID-only. Everything else stays BOTH.
-	var world_mask: Array = []
-	for _y in range(H):
-		var mrow: Array = []
-		mrow.resize(W)
-		mrow.fill(MASK_BOTH)
-		world_mask.append(mrow)
+	# NOTE on the survival checks: in the old generate() they read fg
+	# AFTER the variety/wall/grass passes. Variety only touches 3,
+	# grass only touches 1, wall touches nothing in fg — so no 7 or 5
+	# can have changed between here and there. The bitmap reads here
+	# are exact.
+	var mask_run_worlds: Array = []
 	for run in tall_platform_runs:
+		var w := MASK_BOTH
 		if rng.randi_range(0, 2) == 0:
-			var w: int = MASK_AMBER if rng.randi_range(0, 1) == 0 else MASK_VOID
-			for c in run:
-				# Only gate the cell if it is still a platform — a
-				# later draw may have overwritten it (room carve,
-				# arena); gating the replacement tile would be wrong.
-				if fg[c.y][c.x] == 7:
-					world_mask[c.y][c.x] = w
+			w = MASK_AMBER if rng.randi_range(0, 1) == 0 else MASK_VOID
+		mask_run_worlds.append(w)
+	var mask_vein_worlds: Array = []
 	for vein in amber_veins:
 		var w2: int = MASK_AMBER if rng.randi_range(0, 1) == 0 else MASK_VOID
-		for c in vein:
-			# Same guard: only gate surviving amber-ore cells.
-			if fg[c.y][c.x] == 5:
-				world_mask[c.y][c.x] = w2
-	world_mask[exit_cell.y][exit_cell.x] = MASK_VOID
-	return {"fg": fg, "wall": wall, "rooms": rooms, "spawn": spawn,
-		"exit": exit_cell, "ore": ore_count, "coal": coal_count, "wood": wood_count,
+		mask_vein_worlds.append(w2)
+	# Bucket the mask inputs by chunk (a run/vein can touch 2 chunks).
+	var mask_runs_by_chunk := {}
+	for ri in range(tall_platform_runs.size()):
+		var seen_cids := {}
+		for c in tall_platform_runs[ri]:
+			var cid: int = gen_chunk_id(c.x / GEN_CHUNK, c.y / GEN_CHUNK)
+			if not seen_cids.has(cid):
+				seen_cids[cid] = true
+				if not mask_runs_by_chunk.has(cid):
+					mask_runs_by_chunk[cid] = []
+				(mask_runs_by_chunk[cid] as Array).append(ri)
+	var mask_veins_by_chunk := {}
+	for vi in range(amber_veins.size()):
+		var seen_cids2 := {}
+		for c in amber_veins[vi]:
+			var cid: int = gen_chunk_id(c.x / GEN_CHUNK, c.y / GEN_CHUNK)
+			if not seen_cids2.has(cid):
+				seen_cids2[cid] = true
+				if not mask_veins_by_chunk.has(cid):
+					mask_veins_by_chunk[cid] = []
+				(mask_veins_by_chunk[cid] as Array).append(vi)
+	# Gated-cell census (same set the old _rebuild_world built by
+	# scanning the whole mask — here recorded per chunk, so a runtime
+	# never scans 5M cells to find them).
+	# Census as a SET: an amber cell can be listed in two veins'
+	# cell lists (a later walk can re-write an earlier vein's cell),
+	# so counting per vein overcounts (first spike run: 792 vs the
+	# true mask count 645 on seed 20261101). The mask itself was
+	# always right — only this census was wrong.
+	var gated_set := {}
+	for ri in range(tall_platform_runs.size()):
+		if int(mask_run_worlds[ri]) != MASK_BOTH:
+			for c in tall_platform_runs[ri]:
+				if bm.at(c.x, c.y) == 7:
+					gated_set[c] = true
+	for vi in range(amber_veins.size()):
+		for c in amber_veins[vi]:
+			if bm.at(c.x, c.y) == 5:
+				gated_set[c] = true
+	gated_set[exit_cell] = true
+	var gated_count: int = gated_set.size()
+	return {"rooms": rooms, "spawn": spawn, "exit": exit_cell,
+		"ore": ore_count, "coal": coal_count, "wood": wood_count,
 		"rooms_total": rooms.size(),
-		"rooms_reached": reached, "connected": reached == rooms.size(), "legs": vlegs,
+		"rooms_reached": reached, "connected": reached == rooms.size(),
+		"legs": vlegs,
 		"boss_arena": {"rect": arena_rect, "gate_y": gate_y, "shaft_x": shaft_x,
 			"shaft_top": shaft_top, "spawn_cell": boss_spawn,
 			"room_indices": arena_room_indices},
-		"arena_reached": arena_reached, "world_mask": world_mask}
+		"arena_reached": arena_reached, "arena_repaired": arena_repaired,
+		"seed": seed, "spawn_room": spawn_room, "exit_room": exit_room,
+		"spawn_idx": spawn_idx,
+		"corridors": corridors, "repair_corridor_start": repair_corridor_start,
+		"tall_platform_runs": tall_platform_runs,
+		"amber_veins": amber_veins,
+		"mask_run_worlds": mask_run_worlds, "mask_vein_worlds": mask_vein_worlds,
+		"mask_runs_by_chunk": mask_runs_by_chunk,
+		"mask_veins_by_chunk": mask_veins_by_chunk,
+		"ore_fp_by_chunk": ore_fp_by_chunk,
+		"coal_fp_by_chunk": coal_fp_by_chunk,
+		"wood_fp_by_chunk": wood_fp_by_chunk,
+		"gated_count": gated_count}
+
+# Corridor bbox vs bitmap window, for the chunk pass: skip the
+# carve call entirely when a corridor cannot touch the chunk.
+static func _corridor_hits(bm: _Bitmap, a: Array, b: Array) -> bool:
+	var ax: int = int(a[0]) + int(a[2]) / 2
+	var ay: int = int(a[1]) + int(a[3]) / 2
+	var bx: int = int(b[0]) + int(b[2]) / 2
+	var by: int = int(b[1]) + int(b[3]) / 2
+	var x_lo: int = mini(ax, bx)
+	var x_hi: int = maxi(ax, bx) + 2
+	var y_lo: int = mini(ay, by)
+	var y_hi: int = maxi(ay, by) + 2
+	return x_hi >= bm.ox and x_lo < bm.ox + bm.w and y_hi >= bm.oy and y_lo < bm.oy + bm.h
+
+# --- CHUNK PASS ---------------------------------------------------------
+# Pure stamping from a structure dict. NO RNG. Stamps in generate()'s
+# final-write order (see design §4b) so overwrites resolve identically.
+# Returns the chunk's fg / wall / mask as nested Arrays in LOCAL coords
+# (rows = chunk height, cols = chunk width), plus timing hooks the
+# harness uses (the harness times this call itself).
+static func generate_chunk(st: Dictionary, cx: int, cy: int) -> Dictionary:
+	var rect: Array = gen_chunk_rect(cx, cy)
+	var x0: int = rect[0]
+	var y0: int = rect[1]
+	var x1: int = rect[2]
+	var y1: int = rect[3]
+	# 1-cell top halo: the grass pass reads the cell above. The halo
+	# row is stamped by the same geometry, so its values are exact.
+	var hy0: int = y0 - 1 if y0 > 0 else y0
+	var bm := _Bitmap.new(x1 - x0, y1 - hy0, x0, hy0, 3)
+	var rooms: Array = st["rooms"]
+	var arena: Dictionary = (st["boss_arena"] as Dictionary)
+	var arena_d := {"x": int((arena["rect"] as Array)[0]), "y": int((arena["rect"] as Array)[1]),
+		"w": int((arena["rect"] as Array)[2]), "h": int((arena["rect"] as Array)[3]),
+		"shaft_x": int(arena["shaft_x"]), "shaft_top": int(arena["shaft_top"]),
+		"gate_y": int(arena["gate_y"])}
+	var spawn_room: Array = st["spawn_room"]
+	var exit_room: Array = st["exit_room"]
+	var spawn: Vector2i = st["spawn"]
+	var exit_cell: Vector2i = st["exit"]
+	var corridors: Array = st["corridors"]
+	var repair_start: int = int(st["repair_corridor_start"])
+	var arena_repaired: bool = bool(st["arena_repaired"])
+	# 1. rooms intersecting the rect (carve air, floor row stays solid).
+	for r in rooms:
+		if int(r[0]) < x1 and int(r[0]) + int(r[2]) > x0 and int(r[1]) < y1 and int(r[1]) + int(r[3]) > hy0:
+			_carve_room_into(bm, r)
+	# 2. arena (if it intersects). The footprint is the rect PLUS the
+	# entry shaft above it (shaft_top..gate_y): the shaft is carved by
+	# _carve_arena_into too, and a chunk holding only shaft (no arena
+	# rect) must still carve it — the first spike run missed exactly
+	# those cells (old=air, new=boss-rock).
+	var arena_hits: bool = arena_d["x"] < x1 and arena_d["x"] + arena_d["w"] > x0 and int(arena["shaft_top"]) < y1 and arena_d["y"] + arena_d["h"] > hy0
+	if arena_hits:
+		_carve_arena_into(bm, arena_d)
+	# 3. early corridors (spanning tree + loops + arena connector).
+	for ci in range(0, repair_start):
+		var pair: Array = corridors[ci]
+		if _corridor_hits(bm, pair[0], pair[1]):
+			_carve_corridor_into(bm, pair[0], pair[1])
+	# 4. arena re-carve (a leg can sever its floor/pillars/gate).
+	# Same shaft-inclusive footprint as step 2.
+	if arena_hits:
+		_carve_arena_into(bm, arena_d)
+	# 5. tall platforms.
+	for run in st["tall_platform_runs"]:
+		for c in run:
+			if c.x >= x0 and c.x < x1 and c.y >= hy0 and c.y < y1:
+				bm.put(c.x, c.y, PLATFORM)
+	# 6. ore / coal / wood footprints bucketed to this chunk.
+	# Order among veins does not matter: vein writes never overwrite
+	# each other (see design §4b); only later structural stamps do,
+	# and those come next.
+	var cid: int = gen_chunk_id(cx, cy)
+	for fp_key in ["ore_fp_by_chunk", "coal_fp_by_chunk", "wood_fp_by_chunk"]:
+		var fp: Dictionary = st[fp_key]
+		if fp.has(cid):
+			for cell in fp[cid]:
+				bm.put(int(cell[0]), int(cell[1]), int(cell[2]))
+	# 7. exit brick floor.
+	for xx in range(int(exit_room[0]), int(exit_room[0]) + int(exit_room[2])):
+		bm.put(xx, int(exit_room[1]) + int(exit_room[3]) - 1, 8)
+	# 8. floor guard.
+	_floor_guard_into(bm, spawn_room, spawn, exit_room, exit_cell)
+	# 9. repair corridors (AFTER footprints: in generate() they carve
+	# through ore cells). The arena-repair corridor, if any, is the
+	# LAST corridor in the list — it gets its own step below.
+	var arena_repair_idx := -1
+	if arena_repaired:
+		arena_repair_idx = corridors.size() - 1
+	for ci in range(repair_start, corridors.size()):
+		if ci == arena_repair_idx:
+			continue
+		var pair2: Array = corridors[ci]
+		if _corridor_hits(bm, pair2[0], pair2[1]):
+			_carve_corridor_into(bm, pair2[0], pair2[1])
+	# 10. floor guard again.
+	_floor_guard_into(bm, spawn_room, spawn, exit_room, exit_cell)
+	# 11. arena repair: corridor + re-carve + floor guard.
+	if arena_repaired:
+		var apair: Array = corridors[arena_repair_idx]
+		if _corridor_hits(bm, apair[0], apair[1]):
+			_carve_corridor_into(bm, apair[0], apair[1])
+		_carve_arena_into(bm, arena_d)
+		_floor_guard_into(bm, spawn_room, spawn, exit_room, exit_cell)
+	# 12. ledges (all legs, incl. repairs).
+	_apply_ledges_into(bm, st["legs"], int(st["seed"]))
+	# 13-15. solid variety + wall + grass, per cell, exactly as the
+	# old generate() did (variety is a pure function of (x, y, seed)).
+	var fg: Array = []
+	var wall: Array = []
+	var mask: Array = []
+	for yy in range(y0, y1):
+		var fr: Array = []
+		fr.resize(x1 - x0)
+		var wr: Array = []
+		wr.resize(x1 - x0)
+		var mr: Array = []
+		mr.resize(x1 - x0)
+		mr.fill(MASK_BOTH)
+		# Biome rock is a function of the row only — one table walk
+		# per row, not per cell (was 4096 walks per chunk).
+		var brock: int = int(biome_for_y(yy)["rock"])
+		var row_seed: int = int(st["seed"])
+		for xx in range(x0, x1):
+			var t: int = bm.at(xx, yy)
+			if t == 3:
+				if yy < 5:
+					t = 11 if (xx * 7 + yy) % 5 == 0 else 1
+				else:
+					var h := (xx * 31 + yy * 17) % 20
+					var bx := xx / 3
+					var by := yy / 3
+					if brock == 3:
+						if (bx * 7 + by * 11 + row_seed) % 10 == 0:
+							t = 9
+						elif h == 1:
+							t = 10
+						elif yy > H - 10 and h == 2:
+							t = 12
+					elif brock == TILE_FUNGAL:
+						if (bx * 7 + by * 11 + row_seed) % 10 == 0:
+							t = 9
+						elif h < 12:
+							t = TILE_FUNGAL
+						elif h == 12:
+							t = 10
+					elif brock == TILE_CRYSTAL:
+						if h < 14:
+							t = TILE_CRYSTAL
+						elif h == 14:
+							t = 9
+					elif brock == TILE_EMBER:
+						if h < 11:
+							t = TILE_EMBER
+						elif h < 16:
+							t = 12
+						elif h == 16:
+							t = 10
+					else:  # boss band: solid boss-rock
+						t = TILE_BOSS_ROCK
+			fr[xx - x0] = t
+			# wall behind air / platform only.
+			if t == AIR or t == PLATFORM:
+				wr[xx - x0] = 2 if yy > H * 0.56 else 1
+			else:
+				wr[xx - x0] = 0
+		fg.append(fr)
+		wall.append(wr)
+		mask.append(mr)
+	# grass on the topmost solid row where the cell above is air
+	# (reads the halo row for the chunk's top row).
+	for yy in range(y0, y1):
+		for xx in range(x0, x1):
+			if yy > 0 and fg[yy - y0][xx - x0] == 1 and bm.at(xx, yy - 1) == AIR:
+				fg[yy - y0][xx - x0] = 2
+	# 16. mask: recorded assignments, surviving cells only.
+	var runs_by_chunk: Dictionary = st["mask_runs_by_chunk"]
+	if runs_by_chunk.has(cid):
+		for ri in runs_by_chunk[cid]:
+			var w: int = int((st["mask_run_worlds"] as Array)[ri])
+			if w == MASK_BOTH:
+				continue
+			for c in (st["tall_platform_runs"] as Array)[ri]:
+				if c.x >= x0 and c.x < x1 and c.y >= y0 and c.y < y1 and fg[c.y - y0][c.x - x0] == 7:
+					mask[c.y - y0][c.x - x0] = w
+	var veins_by_chunk: Dictionary = st["mask_veins_by_chunk"]
+	if veins_by_chunk.has(cid):
+		for vi in veins_by_chunk[cid]:
+			var w2: int = int((st["mask_vein_worlds"] as Array)[vi])
+			for c in (st["amber_veins"] as Array)[vi]:
+				if c.x >= x0 and c.x < x1 and c.y >= y0 and c.y < y1 and fg[c.y - y0][c.x - x0] == 5:
+					mask[c.y - y0][c.x - x0] = w2
+	if exit_cell.x >= x0 and exit_cell.x < x1 and exit_cell.y >= y0 and exit_cell.y < y1:
+		mask[exit_cell.y - y0][exit_cell.x - x0] = MASK_VOID
+	return {"fg": fg, "wall": wall, "mask": mask, "rect": [x0, y0, x1, y1]}
+
+# --- FULL WORLD (assembled from chunks) ---------------------------------
+# generate(seed) returns the identical dict the old generate() did:
+# fg / wall / world_mask as nested Arrays plus rooms, spawn, exit,
+# ore/coal/wood, rooms_reached, connected, legs, boss_arena,
+# arena_reached. main.gd is untouched.
+static func generate(seed: int) -> Dictionary:
+	var st := generate_structure(seed)
+	var fg: Array = []
+	var wall: Array = []
+	var world_mask: Array = []
+	for _y in range(H):
+		var fr: Array = []
+		fr.resize(W)
+		fr.fill(0)
+		var wr: Array = []
+		wr.resize(W)
+		wr.fill(0)
+		var mr: Array = []
+		mr.resize(W)
+		mr.fill(MASK_BOTH)
+		fg.append(fr)
+		wall.append(wr)
+		world_mask.append(mr)
+	for cy in range(gen_chunk_rows()):
+		for cx in range(gen_chunk_cols()):
+			var ch := generate_chunk(st, cx, cy)
+			var r: Array = ch["rect"]
+			var x0: int = r[0]
+			var y0: int = r[1]
+			var cfg: Array = ch["fg"]
+			var cwall: Array = ch["wall"]
+			var cmask: Array = ch["mask"]
+			for ly in range(cfg.size()):
+				for lx in range((cfg[ly] as Array).size()):
+					fg[y0 + ly][x0 + lx] = int((cfg[ly] as Array)[lx])
+					wall[y0 + ly][x0 + lx] = int((cwall[ly] as Array)[lx])
+					world_mask[y0 + ly][x0 + lx] = int((cmask[ly] as Array)[lx])
+	return {"fg": fg, "wall": wall, "rooms": st["rooms"], "spawn": st["spawn"],
+		"exit": st["exit"], "ore": st["ore"], "coal": st["coal"], "wood": st["wood"],
+		"rooms_total": st["rooms_total"],
+		"rooms_reached": st["rooms_reached"], "connected": st["connected"], "legs": st["legs"],
+		"boss_arena": st["boss_arena"],
+		"arena_reached": st["arena_reached"], "world_mask": world_mask}

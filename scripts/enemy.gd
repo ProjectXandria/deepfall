@@ -115,6 +115,10 @@ var _wander_timer := 0.0
 var _attack_timer := 0.0
 var _attack_duration := 0.5
 var _strike_at := 0.4
+# Relic spine (system 9): the chamber Warden's slam stretches the
+# whole attack (wind-up + strike point) so the telegraph reads.
+# 1.0 everywhere else; main sets 2.0 on the chamber guard only.
+var windup_mult := 1.0
 var _struck := false
 var _cooldown_timer := 0.0
 var _hurt_timer := 0.0
@@ -282,10 +286,10 @@ func _ai(delta: float) -> void:
 	if dist <= attack_range and dy < 56.0:
 		# Start attack: face the player, plant, windup then strike.
 		facing = 1 if to_player.x >= 0.0 else -1
-		_attack_duration = _attack_frames.size() / 8.0
+		_attack_duration = _attack_frames.size() / 8.0 * windup_mult
 		# W5: mimic attack is 4 frames (0.5s): strike must land
 		# inside the animation, so clamp the strike point to 60% in.
-		_strike_at = minf(STRIKE_AT, _attack_duration * 0.6)
+		_strike_at = minf(STRIKE_AT * windup_mult, _attack_duration * 0.6)
 		_attack_timer = _attack_duration
 		_struck = false
 		vel.x = 0.0
